@@ -202,6 +202,9 @@ print("  ok   event filtering by kind")
 PY
 if [ $? -eq 0 ]; then pass=$((pass+9)); else fail=$((fail+1)); fi
 
+echo "== daemon/app contract =="
+check "json contract matches client" "python3 $ROOT/scripts/check-contract.py"
+
 echo "== module converter =="
 if [ -f "$ROOT/modules/convert.py" ]; then
   check "converter self-test" "python3 $ROOT/modules/convert.py --selftest"

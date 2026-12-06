@@ -63,13 +63,23 @@ ioctls in `kernel/omniroot.h` to drop the process hop.
 ## Verifying without a compile
 
 ```bash
-python3 ../scripts/check-kotlin.py
+python3 ../scripts/check-kotlin.py     # structure of the Kotlin
+python3 ../scripts/check-contract.py   # daemon JSON vs what this client parses
 ```
 
-Checks brace/paren balance (string- and comment-aware), unused imports, dead
-private composables, that every `Destination` has a screen in the `when` block,
-that every referenced screen function exists, that the gradle/manifest/res files
-are present, that every `android:name` in the manifest resolves to a real Kotlin
-class (a declared receiver with no class is an install-time crash), and that
-every permission used in code is declared. All XML is parsed too. It is not a
-compiler — the first real `./gradlew assembleDebug` is still required.
+`check-kotlin.py` checks brace/paren balance (string- and comment-aware), unused
+imports, dead private composables, that every `Destination` has a screen in the
+`when` block, that every referenced screen function exists, that the
+gradle/manifest/res files are present, that every `android:name` in the manifest
+resolves to a real Kotlin class (a declared receiver with no class is an
+install-time crash), and that every permission used in code is declared.
+
+`check-contract.py` is the important one for `OmnirootClient.kt`: it runs the
+real daemon and asserts every field this client reads is actually emitted. A
+renamed key would otherwise compile fine and silently render as `0` or `""` —
+`optString("versionCode")` on a daemon emitting `version_code` gives no error,
+just an empty screen. Both scripts are negative-tested: breaking the thing they
+check makes them fail.
+
+Neither is a compiler — the first real `./gradlew assembleDebug` is still
+required.

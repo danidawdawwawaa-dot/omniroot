@@ -8,7 +8,7 @@ flashable image. See [`docs/scope.md`](docs/scope.md) for exactly what is done.
 
 ```
 $ ./scripts/test.sh
-passed 60, failed 0
+passed 61, failed 0
 ```
 
 ## The idea in one paragraph
@@ -99,7 +99,8 @@ userspace/ omnirootd reference daemon + store.py (repos, safety, boot guard)
 kernel/    ABI contract (omniroot.h) + per-backend build notes
 manager/   Kotlin/Compose app: drawer + bottom nav, 7 screens, adaptive icon
 modules/   converter from Magisk/KernelSU/APatch modules
-scripts/   test suite + Kotlin structural checker + synthetic boot images
+scripts/   test suite + Kotlin structural checker + daemon/app contract checker
+           + synthetic boot images
 toolchain/ what a device build needs
 ```
 
