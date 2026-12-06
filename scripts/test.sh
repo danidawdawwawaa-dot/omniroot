@@ -184,8 +184,23 @@ print("  ok   bootloop guard quarantined the module")
 run("boot", "good")
 assert json.loads(run("boot", "status"))["boot_count"] == 0
 print("  ok   recovery after quarantine")
+
+# activity log: every mutation above must be recorded
+ev = json.loads(run("events", "--limit", "200"))
+kinds = [e["kind"] for e in ev]
+for want in ("install", "bootloop_quarantine"):
+    assert want in kinds, (want, kinds)
+assert ev == sorted(ev, key=lambda e: e["ts"], reverse=True), "events not newest-first"
+print("  ok   activity log recorded installs and quarantine")
+quar = [e for e in ev if e["kind"] == "bootloop_quarantine"]
+assert quar and quar[0].get("module"), "quarantine event has no subject: %s" % quar
+assert "moda" in quar[0]["module"], quar[0]
+print("  ok   quarantine event names the module")
+grants_only = json.loads(run("events", "--kind", "grant"))
+assert all(e["kind"] == "grant" for e in grants_only), grants_only
+print("  ok   event filtering by kind")
 PY
-if [ $? -eq 0 ]; then pass=$((pass+6)); else fail=$((fail+1)); fi
+if [ $? -eq 0 ]; then pass=$((pass+9)); else fail=$((fail+1)); fi
 
 echo "== module converter =="
 if [ -f "$ROOT/modules/convert.py" ]; then
@@ -200,6 +215,8 @@ check "adaptive icon parses" "python3 -c \"import xml.dom.minidom as m;m.parse('
 check "manifest declares MainActivity" "rg -q 'MainActivity' '$ROOT/manager/app/src/main/AndroidManifest.xml'"
 check "gradle declares compose" "rg -q 'compose = true' '$ROOT/manager/app/build.gradle.kts'"
 check "gradle has icons-extended" "rg -q 'material-icons-extended' '$ROOT/manager/app/build.gradle.kts'"
+check "manifest receiver resolves" "rg -q 'class BootReceiver' '$ROOT/manager/app/src/main/java/dev/omniroot/manager/BootReceiver.kt'"
+check "every kotlin file declares a package" "! rg --files-without-match '^package ' '$ROOT/manager/app/src/main/java' -g '*.kt'"
 
 echo
 echo "----------------------------------------"

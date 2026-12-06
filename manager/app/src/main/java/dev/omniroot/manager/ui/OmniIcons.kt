@@ -6,6 +6,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
@@ -24,6 +25,7 @@ object OmniIcons {
     val Store: ImageVector = Icons.Filled.Storage
     val Apps: ImageVector = Icons.Filled.Security
     val Settings: ImageVector = Icons.Filled.Settings
+    val Activity: ImageVector = Icons.Filled.History
 
     val Update: ImageVector = Icons.Filled.SystemUpdate
     val Refresh: ImageVector = Icons.Filled.Refresh

@@ -7,8 +7,13 @@
   one manager, one module contract, with a swappable privilege backend.
 - Working, testable userspace code: boot-image **inspector/patcher**, **backend
   detection**, **grant database**, **module lifecycle**, **mount planner**,
-  **migrator** for all three upstream layouts.
-- A **manager app skeleton** (Kotlin/Compose) wired to that contract.
+  **migrator** for all three upstream layouts, and a **module ecosystem**
+  (repository indexes, verified install, updates, bootloop quarantine, activity
+  log).
+- A **manager app** (Kotlin/Compose): seven screens, drawer + bottom bar,
+  adaptive vector icon, boot receiver. Structurally verified and XML-parsed, but
+  **not compiled** — no Kotlin compiler or Android SDK on the machine it was
+  written on.
 
 ## Is not
 

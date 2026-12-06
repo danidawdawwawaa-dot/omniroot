@@ -58,6 +58,49 @@ class State:
     def db(self):
         return self.p("grants.db")
 
+    # ---- activity log
+    def event(self, kind, **fields):
+        """Append one JSON line to logs/events.jsonl.
+
+        Everything that mutates state goes through here, so the manager can show
+        an activity feed instead of guessing. Never raises: a logging failure
+        must not fail the operation the user asked for.
+        """
+        rec = {
+            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "ts": int(time.time()),
+            "kind": kind,
+        }
+        rec.update(fields)
+        try:
+            os.makedirs(self.p("logs"), exist_ok=True)
+            with open(self.p("logs", "events.jsonl"), "a") as f:
+                f.write(json.dumps(rec, sort_keys=True) + "\n")
+        except OSError:
+            pass
+        return rec
+
+    def events(self, limit=100, kind=None):
+        path = self.p("logs", "events.jsonl")
+        try:
+            with open(path) as f:
+                lines = f.readlines()
+        except OSError:
+            return []
+        out = []
+        for line in lines[-limit * 3 :]:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if kind and rec.get("kind") != kind:
+                continue
+            out.append(rec)
+        return out[-limit:][::-1]
+
     # ---- lifecycle
     def init(self):
         for d in ("", "modules", "kpm", "logs", "overlay", "run"):
@@ -104,6 +147,7 @@ class State:
         )
         con.commit()
         con.close()
+        self.event("grant", package=pkg, uid=uid)
         return {"package": pkg, "uid": uid, "profile": profile or {}}
 
     def revoke(self, pkg):
@@ -111,6 +155,8 @@ class State:
         cur = con.execute("DELETE FROM grants WHERE package=?", (pkg,))
         con.commit()
         con.close()
+        if cur.rowcount > 0:
+            self.event("revoke", package=pkg)
         return cur.rowcount > 0
 
     def grants(self):
@@ -141,9 +187,11 @@ class State:
     def backend_set(self, name):
         if name not in BACKENDS:
             raise SystemExit("backend must be one of: %s" % ", ".join(BACKENDS))
+        previous = self.backend_get()
         os.makedirs(self.root, exist_ok=True)
         with open(self.p("backend"), "w") as f:
             f.write(name + "\n")
+        self.event("backend", **{"from": previous, "to": name})
         return name
 
     # ---- modules
@@ -210,6 +258,13 @@ class State:
         )
         con.commit()
         con.close()
+        self.event(
+            "install",
+            module=mid,
+            version=props.get("version", "?"),
+            source=src,
+            path=dest,
+        )
         return {
             "id": mid,
             "name": props.get("name", mid),
@@ -277,6 +332,7 @@ class State:
         )
         con.commit()
         con.close()
+        self.event("enable" if enabled else "disable", module=mid)
         return {"id": mid, "enabled": enabled}
 
     def module_remove(self, mid):
@@ -288,6 +344,7 @@ class State:
         con.execute("DELETE FROM modules WHERE id=?", (mid,))
         con.commit()
         con.close()
+        self.event("remove", module=mid)
         return {"id": mid, "removed": True}
 
     # ---- mount planner (ADR-002: no metamodule needed)
@@ -362,6 +419,15 @@ class State:
             except sqlite3.Error as e:
                 skipped.append("grants: %s" % e)
 
+        self.event(
+            "migrate",
+            **{
+                "from": flavour,
+                "source": src,
+                "modules": len(imported),
+                "grants": grant_count,
+            },
+        )
         return {
             "flavour": flavour,
             "from": src,
@@ -465,7 +531,11 @@ class State:
         g = self._guard()
         res = g.boot()
         if res["tripped"]:
-            res["quarantined"] = self.quarantine_recent()
+            q = self.quarantine_recent()
+            res["quarantined"] = q
+            # `module` is the field the manager renders as the subject line;
+            # `modules` keeps the structured list for anything else.
+            self.event("bootloop_quarantine", module=", ".join(q) or "-", modules=q)
         return res
 
     def boot_good(self):
@@ -755,6 +825,10 @@ def main(argv=None):
     sub.add_parser("caps")
     sub.add_parser("health")
 
+    ev = sub.add_parser("events")
+    ev.add_argument("--limit", type=int, default=50)
+    ev.add_argument("--kind")
+
     a = ap.parse_args(argv)
     if a.cmd == "selftest":
         return selftest()
@@ -873,6 +947,8 @@ def _run(ap, a):
                 indent=2,
             )
         )
+    elif a.cmd == "events":
+        print(json.dumps(st.events(limit=a.limit, kind=a.kind), indent=2))
     return 0
 
 

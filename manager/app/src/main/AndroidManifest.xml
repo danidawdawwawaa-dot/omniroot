@@ -28,5 +28,18 @@
             </intent-filter>
         </activity>
 
+        <!-- Bootloop protection: starts the boot counter early, and marks a
+             healthy boot good so modules are not quarantined after a clean
+             reboot. Not exported: nothing outside the app may drive it. -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="false"
+            android:directBootAware="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
     </application>
 </manifest>

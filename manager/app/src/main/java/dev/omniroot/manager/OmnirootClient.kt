@@ -78,10 +78,20 @@ class OmnirootClient(
         val author: String,
         val description: String,
         val zip: String?,
+        val sha256: String?,
         val installed: Boolean,
         val installedVersion: String?,
         val updateAvailable: Boolean,
         val repo: String,
+    )
+
+    data class Event(
+        val at: String,
+        val ts: Long,
+        val kind: String,
+        val module: String?,
+        val pkg: String?,
+        val detail: String,
     )
 
     data class BootStatus(
@@ -223,10 +233,18 @@ class OmnirootClient(
 
     suspend fun removeRepo(name: String) = exec("repo", "remove", name).let { }
 
-    suspend fun refreshStore(): List<StoreEntry> {
+    /** One screen load = one `repo refresh`. */
+    data class StoreSnapshot(
+        val entries: List<StoreEntry>,
+        val errors: List<String>,
+    ) {
+        val updates: List<StoreEntry> get() = entries.filter { it.updateAvailable }
+    }
+
+    suspend fun storeSnapshot(): StoreSnapshot {
         val o = JSONObject(execJson("repo", "refresh"))
         val arr = o.optJSONArray("available") ?: JSONArray()
-        return (0 until arr.length()).map { i ->
+        val entries = (0 until arr.length()).map { i ->
             val e = arr.getJSONObject(i)
             StoreEntry(
                 id = e.getString("id"),
@@ -236,21 +254,22 @@ class OmnirootClient(
                 author = e.optString("author", ""),
                 description = e.optString("description", ""),
                 zip = e.optString("zip", "").takeIf { it.isNotBlank() },
+                sha256 = e.optString("sha256", "").takeIf { it.isNotBlank() },
                 installed = e.optBoolean("installed", false),
                 installedVersion = e.optString("installed_version", "").takeIf { it.isNotBlank() },
                 updateAvailable = e.optBoolean("update_available", false),
                 repo = e.optString("repo", ""),
             )
         }
+        val errArr = o.optJSONArray("errors") ?: JSONArray()
+        val errors = (0 until errArr.length()).map {
+            val o2 = errArr.getJSONObject(it)
+            "${o2.optString("repo", "?")}: ${o2.optString("error", "unknown error")}"
+        }
+        return StoreSnapshot(entries, errors)
     }
 
-    suspend fun storeErrors(): List<String> {
-        val o = JSONObject(execJson("repo", "refresh"))
-        val arr = o.optJSONArray("errors") ?: JSONArray()
-        return (0 until arr.length()).map {
-            arr.getJSONObject(it).optString("error", "unknown error")
-        }
-    }
+    suspend fun refreshStore(): List<StoreEntry> = storeSnapshot().entries
 
     suspend fun installFromStore(url: String, sha256: String? = null): String {
         val args = mutableListOf("store", "install", url)
@@ -261,20 +280,18 @@ class OmnirootClient(
         return exec(*args.toTypedArray())
     }
 
-    suspend fun updates(): List<StoreEntry> =
-        refreshStore().filter { it.updateAvailable }
-
     suspend fun updateAll(dryRun: Boolean = false): String {
         val args = mutableListOf("store", "update-all")
         if (dryRun) args += "--dry-run"
         return exec(*args.toTypedArray())
     }
 
-    suspend fun search(query: String): List<StoreEntry> {
+    /** Filter an already fetched list — the Store screen must not re-fetch per keystroke. */
+    fun search(query: String, entries: List<StoreEntry>): List<StoreEntry> {
         val q = query.trim()
-        return refreshStore().filter {
-            q.isEmpty() ||
-                it.id.contains(q, true) ||
+        if (q.isEmpty()) return entries
+        return entries.filter {
+            it.id.contains(q, true) ||
                 it.name.contains(q, true) ||
                 it.description.contains(q, true)
         }
@@ -296,6 +313,36 @@ class OmnirootClient(
 
     suspend fun migrate(flavour: String, from: String): String =
         exec("migrate", flavour, "--from", from)
+
+    // ---------------------------------------------------------------- activity
+
+    suspend fun events(limit: Int = 50, kind: String? = null): List<Event> {
+        val args = mutableListOf("events", "--limit", limit.toString())
+        if (!kind.isNullOrBlank()) {
+            args += "--kind"
+            args += kind
+        }
+        val arr = JSONArray(execJson(*args.toTypedArray()))
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            val extra = o.keys().asSequence()
+                .filter { it !in ("at", "ts", "kind") }
+                .map { k ->
+                    val v = o.optString(k, "")
+                    if (v.isBlank()) null else "$k=$v"
+                }
+                .filterNotNull()
+                .joinToString("  ")
+            Event(
+                at = o.optString("at", ""),
+                ts = o.optLong("ts"),
+                kind = o.optString("kind", "?"),
+                module = o.optString("module", "").takeIf { it.isNotBlank() },
+                pkg = o.optString("package", "").takeIf { it.isNotBlank() },
+                detail = extra,
+            )
+        }
+    }
 }
 
 private fun JSONArray?.toStringList(): List<String> {

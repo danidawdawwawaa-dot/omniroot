@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.omniroot.manager.ui.ApacheCreditsScreen
+import dev.omniroot.manager.ui.ActivityScreen
 import dev.omniroot.manager.ui.AppsScreen
 import dev.omniroot.manager.ui.ModulesScreen
 import dev.omniroot.manager.ui.OmniIcons
@@ -69,6 +70,7 @@ enum class Destination(
     Modules("Modules", "Installed modules", OmniIcons.Modules, true),
     Store("Store", "Browse and update modules", OmniIcons.Store, true),
     Apps("Apps", "Root grants and app profiles", OmniIcons.Apps, true),
+    Activity("Activity", "Audit trail of every change", OmniIcons.Activity, false),
     Settings("Settings", "Backend, repositories, migration", OmniIcons.Settings, false),
     Credits("Credits", "What this merges, and licences", OmniIcons.Build, false),
 }
@@ -156,6 +158,7 @@ fun OmnirootApp(client: OmnirootClient) {
                         Destination.Modules -> ModulesScreen(client, ::notify)
                         Destination.Store -> StoreScreen(client, ::notify)
                         Destination.Apps -> AppsScreen(client, ::notify)
+                        Destination.Activity -> ActivityScreen(client, ::notify)
                         Destination.Settings -> SettingsScreen(client, ::notify)
                         Destination.Credits -> ApacheCreditsScreen()
                     }

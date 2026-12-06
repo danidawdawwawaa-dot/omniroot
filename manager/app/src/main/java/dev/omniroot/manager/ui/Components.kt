@@ -31,13 +31,9 @@ fun Chip(
     color: Color = MaterialTheme.colorScheme.primary,
     icon: ImageVector? = null,
     modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
 ) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(50),
-        color = color.copy(alpha = 0.16f),
-        contentColor = color,
-    ) {
+    val body: @Composable () -> Unit = {
         Row(
             Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -52,6 +48,24 @@ fun Chip(
                 fontWeight = FontWeight.Medium,
             )
         }
+    }
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            modifier = modifier,
+            shape = RoundedCornerShape(50),
+            color = color.copy(alpha = 0.16f),
+            contentColor = color,
+            content = body,
+        )
+    } else {
+        Surface(
+            modifier = modifier,
+            shape = RoundedCornerShape(50),
+            color = color.copy(alpha = 0.16f),
+            contentColor = color,
+            content = body,
+        )
     }
 }
 

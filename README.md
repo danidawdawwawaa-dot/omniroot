@@ -8,7 +8,7 @@ flashable image. See [`docs/scope.md`](docs/scope.md) for exactly what is done.
 
 ```
 $ ./scripts/test.sh
-passed 55, failed 0
+passed 60, failed 0
 ```
 
 ## The idea in one paragraph
@@ -36,12 +36,16 @@ the three upstreams, adaptive vector launcher icon (no binary assets).
 | **Modules** | Installed modules with enable/disable, mount points, script counts |
 | **Store** | Browse module repositories, search, install, per-module update, update-all |
 | **Apps** | Root grants with uid, SELinux context, capabilities, revoke |
+| **Activity** | Audit trail of every state change, filterable, newest first |
 | **Settings** | Switch backend, manage repositories, migrate from Magisk/KernelSU/APatch |
 | **Credits** | Provenance and licence split, per feature |
 
 The app talks to the daemon over one JSON contract
 (`OmnirootClient.kt`). To go native, replace `exec()` with binder calls or the
 ioctls in `kernel/omniroot.h` — no other file changes.
+
+`BootReceiver` counts the boot and marks a healthy one good, so the bootloop
+protection survives a reboot cycle without the user touching anything.
 
 ## Module ecosystem
 
@@ -57,6 +61,9 @@ Full Magisk-compatible lifecycle, not a stub:
 - **Mount planning** — overlay vs stacked-overlay per mount point, conflict
   detection, no metamodule required (ADR-002)
 - **Migration** — import modules and root grants from Magisk, KernelSU or APatch
+- **Activity log** — every mutation (install, enable, grant, backend switch,
+  migration, quarantine) appended to `logs/events.jsonl` and readable through
+  `omnirootd events`, which is what the app's Activity screen renders
 
 ## What actually runs today
 
@@ -77,6 +84,7 @@ Full Magisk-compatible lifecycle, not a stub:
 ./userspace/omnirootd/omnirootd.py --root /tmp/st store updates
 ./userspace/omnirootd/omnirootd.py --root /tmp/st store update-all
 ./userspace/omnirootd/omnirootd.py --root /tmp/st boot start   # bootloop guard
+./userspace/omnirootd/omnirootd.py --root /tmp/st events        # activity feed
 
 # the whole suite, no device required
 ./scripts/test.sh
@@ -89,7 +97,7 @@ docs/      design.md · decisions.md (ADRs) · scope.md · merging.md
 patch/     boot image inspector/patcher + backend selection (runs on a PC)
 userspace/ omnirootd reference daemon + store.py (repos, safety, boot guard)
 kernel/    ABI contract (omniroot.h) + per-backend build notes
-manager/   Kotlin/Compose app: drawer + bottom nav, 6 screens, adaptive icon
+manager/   Kotlin/Compose app: drawer + bottom nav, 7 screens, adaptive icon
 modules/   converter from Magisk/KernelSU/APatch modules
 scripts/   test suite + Kotlin structural checker + synthetic boot images
 toolchain/ what a device build needs

@@ -42,12 +42,17 @@ fun StoreScreen(
 ) {
     var query by remember { mutableStateOf("") }
     var entries by remember { mutableStateOf<List<StoreEntry>?>(null) }
+    var errors by remember { mutableStateOf<List<String>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     suspend fun reload() {
         busy = true
-        runCatching { entries = client.refreshStore() }
+        runCatching { client.storeSnapshot() }
+            .onSuccess {
+                entries = it.entries
+                errors = it.errors
+            }
             .onFailure { onMessage(UiMessage(it.message ?: "store unavailable", true)) }
         busy = false
     }
@@ -56,12 +61,7 @@ fun StoreScreen(
 
     val list = entries
     val updates = list?.filter { it.updateAvailable } ?: emptyList()
-    val shown = list?.filter {
-        query.isBlank() ||
-            it.id.contains(query, true) ||
-            it.name.contains(query, true) ||
-            it.description.contains(query, true)
-    } ?: emptyList()
+    val shown = list?.let { client.search(query, it) } ?: emptyList()
 
     Column(modifier.fillMaxSize()) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
@@ -113,6 +113,26 @@ fun StoreScreen(
             }
         }
 
+        if (errors.isNotEmpty()) {
+            Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "${errors.size} repository error(s)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    errors.take(4).forEach {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+
         if (list == null) {
             EmptyState(
                 "No repositories",
@@ -137,16 +157,20 @@ fun StoreScreen(
         ) {
             items(shown, key = { it.repo + "/" + it.id }) { e ->
                 StoreCard(e) {
-                    val zip = e.zip ?: return@StoreCard
-                    scope.launch {
-                        busy = true
-                        runCatching { client.installFromStore(zip) }
-                            .onSuccess {
-                                onMessage(UiMessage("${e.id} ${if (e.updateAvailable) "updated" else "installed"}"))
-                                reload()
-                            }
-                            .onFailure { onMessage(UiMessage(it.message ?: "install failed", true)) }
-                        busy = false
+                    val zip = e.zip
+                    if (zip == null) {
+                        onMessage(UiMessage("${e.id} has no download link", true))
+                    } else {
+                        scope.launch {
+                            busy = true
+                            runCatching { client.installFromStore(zip, e.sha256) }
+                                .onSuccess {
+                                    onMessage(UiMessage("${e.id} ${if (e.updateAvailable) "updated" else "installed"}"))
+                                    reload()
+                                }
+                                .onFailure { onMessage(UiMessage(it.message ?: "install failed", true)) }
+                            busy = false
+                        }
                     }
                 }
             }

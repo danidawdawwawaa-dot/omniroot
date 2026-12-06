@@ -244,6 +244,62 @@ def main():
         if not os.path.exists(os.path.join(ROOT, req)):
             problems.append("missing %s" % req)
 
+    # Every android:name in the manifest must resolve to a Kotlin class. A
+    # declared activity/receiver with no class is an install-time crash, and it
+    # is exactly the kind of bug a structural check should catch.
+    manifest = os.path.join(ROOT, "app/src/main/AndroidManifest.xml")
+    if os.path.exists(manifest):
+        import xml.dom.minidom
+
+        doc = None
+        try:
+            doc = xml.dom.minidom.parse(manifest)
+        except Exception as e:  # noqa: BLE001 - any parse failure is a problem
+            problems.append("AndroidManifest.xml does not parse: %s" % e)
+
+        if doc is not None:
+            pkg = "dev.omniroot.manager"
+            ns = "http://schemas.android.com/apk/res/android"
+            for tag in ("activity", "service", "receiver", "provider"):
+                for node in doc.getElementsByTagName(tag):
+                    name = node.getAttributeNS(ns, "name")
+                    if not name:
+                        problems.append("manifest <%s> has no android:name" % tag)
+                        continue
+                    cls = name.lstrip(".") if name.startswith(".") else name
+                    rel = os.path.join(
+                        SRC, pkg.replace(".", "/"), cls.replace(".", "/") + ".kt"
+                    )
+                    if not os.path.exists(rel):
+                        problems.append(
+                            'manifest declares <%s android:name="%s"> but %s does '
+                            "not exist" % (tag, name, os.path.relpath(rel, ROOT))
+                        )
+                    else:
+                        txt = open(rel, encoding="utf-8").read()
+                        base = cls.split(".")[-1]
+                        if not re.search(r"class\s+%s\b" % re.escape(base), txt):
+                            problems.append(
+                                "manifest references %s but %s has no "
+                                "`class %s`" % (name, os.path.basename(rel), base)
+                            )
+
+            # permissions used in code must be declared
+            all_src = "\n".join(open(f, encoding="utf-8").read() for f in files)
+            used = {
+                m.group(1)
+                for m in re.finditer(r"android\.permission\.([A-Z_]+)", all_src)
+            }
+            declared = {
+                n.getAttributeNS(ns, "name").rsplit(".", 1)[-1]
+                for n in doc.getElementsByTagName("uses-permission")
+            }
+            for u in sorted(used - declared):
+                problems.append(
+                    "code uses android.permission.%s but the manifest does not "
+                    "declare it" % u
+                )
+
     print("checked %d Kotlin files" % len(files))
     for w in warnings:
         print("  warn  %s" % w)

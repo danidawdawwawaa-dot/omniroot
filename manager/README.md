@@ -15,6 +15,7 @@ Material 3 app, one surface for all three root models.
 | Modules | per-module card: status dot, version/mount/script chips, enable switch |
 | Store | search field, refresh, update-all, per-repo entries with installed/update/chip state |
 | Apps | grants with uid, SELinux, caps, revoke button |
+| Activity | audit trail, filter chips (All / Installs / Grants / Quarantine), newest first |
 | Settings | backend radio group with descriptions, repository add/remove, migration from Magisk/KernelSU/APatch, about |
 | Credits | provenance table and licence split |
 
@@ -33,12 +34,14 @@ colours converging on one node — the merge, literally.
 
 ```
 MainActivity.kt        drawer + bottom bar + snackbar shell, Destination enum
+BootReceiver.kt        BOOT_COMPLETED: boot counter + mark healthy (bootloop protect)
 OmnirootClient.kt      the only file that talks to omnirootd (JSON contract)
 ui/Theme.kt            colour scheme + backendColor()
 ui/OmniIcons.kt        single source of iconography
-ui/Components.kt       Chip, DetailRow, SectionHeader, StatusDot, EmptyState
+ui/Components.kt       Chip (tappable), DetailRow, SectionHeader, StatusDot, EmptyState
 ui/StatusAndModules.kt Status + Modules screens
 ui/StoreAndApps.kt     Store + Apps screens
+ui/ActivityScreen.kt   audit trail with filter chips
 ui/SettingsScreen.kt   backend, repos, migration, about
 ui/CreditsScreen.kt    provenance
 ```
@@ -65,6 +68,8 @@ python3 ../scripts/check-kotlin.py
 
 Checks brace/paren balance (string- and comment-aware), unused imports, dead
 private composables, that every `Destination` has a screen in the `when` block,
-that every referenced screen function exists, and that the gradle/manifest/res
-files are present. All XML is parsed too. It is not a compiler — the first real
-`./gradlew assembleDebug` is still required.
+that every referenced screen function exists, that the gradle/manifest/res files
+are present, that every `android:name` in the manifest resolves to a real Kotlin
+class (a declared receiver with no class is an install-time crash), and that
+every permission used in code is declared. All XML is parsed too. It is not a
+compiler — the first real `./gradlew assembleDebug` is still required.
