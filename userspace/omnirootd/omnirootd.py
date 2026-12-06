@@ -31,7 +31,11 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import store  # noqa: E402  (module ecosystem: repos, updates, safety)
 
 DEFAULT_ROOT = os.environ.get("OMNIROOT_STATE", "/data/adb/omniroot")
 
@@ -366,6 +370,165 @@ class State:
             "skipped": skipped,
         }
 
+    # ---- module ecosystem (store.py)
+    def repos(self):
+        return store.repo_meta(self.root)
+
+    def repo_add(self, name, url, enabled=True):
+        repos = [r for r in self.repos() if r.get("name") != name]
+        repos.append({"name": name, "url": url, "enabled": enabled})
+        store.save_repo_meta(self.root, repos)
+        return repos
+
+    def repo_remove(self, name):
+        repos = [r for r in self.repos() if r.get("name") != name]
+        store.save_repo_meta(self.root, repos)
+        return repos
+
+    def repo_refresh(self):
+        """Fetch every enabled repo; return entries with update info merged in."""
+        installed = {m["id"]: m for m in self.module_list()}
+        out = {"repos": [], "available": [], "updates": [], "errors": []}
+        cache_dir = self.p("cache")
+        for r in self.repos():
+            if not r.get("enabled", True):
+                continue
+            try:
+                entries, _ = store.fetch_repo(
+                    store.Repo(r["name"], r["url"]), cache_dir
+                )
+            except Exception as e:
+                out["errors"].append({"repo": r["name"], "error": str(e)})
+                continue
+            out["repos"].append(
+                {"name": r["name"], "url": r["url"], "count": len(entries)}
+            )
+            for e in entries:
+                e = dict(e, repo=r["name"])
+                local = installed.get(e["id"])
+                e["installed"] = bool(local)
+                if local:
+                    e["installed_version"] = local["version"]
+                    e["update_available"] = store.is_newer(
+                        e["version"],
+                        e["versionCode"],
+                        local["version"],
+                        store._as_int(local.get("versionCode")),
+                    )
+                    if e["update_available"]:
+                        out["updates"].append(e)
+                out["available"].append(e)
+        return out
+
+    def module_install_url(self, url, sha256=None, keep=False):
+        """Download, validate, then install. Never installs an unvalidated zip."""
+        os.makedirs(self.p("cache"), exist_ok=True)
+        dest = self.p("cache", "download-%d.zip" % int(time.time() * 1000))
+        try:
+            digest = store.download(url, dest, expect_sha256=sha256)
+            info = store.validate_archive(dest)
+            res = self.module_install(dest)
+            res["sha256"] = digest
+            res["archive"] = info["archive"]
+            return res
+        finally:
+            if not keep:
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
+
+    def module_update_all(self, dry_run=False):
+        """Install every available update, newest first."""
+        report = {"updated": [], "skipped": [], "failed": []}
+        for e in self.repo_refresh()["updates"]:
+            if not e.get("zip"):
+                report["skipped"].append({"id": e["id"], "why": "no download url"})
+                continue
+            if dry_run:
+                report["updated"].append(
+                    {"id": e["id"], "to": e["version"], "dry_run": True}
+                )
+                continue
+            try:
+                self.module_install_url(e["zip"], e.get("sha256"))
+                report["updated"].append({"id": e["id"], "to": e["version"]})
+            except Exception as ex:
+                report["failed"].append({"id": e["id"], "error": str(ex)})
+        return report
+
+    # ---- bootloop protection (Magisk --bootloop-protect equivalent)
+    def _guard(self):
+        return store.BootGuard(self.root)
+
+    def boot(self):
+        g = self._guard()
+        res = g.boot()
+        if res["tripped"]:
+            res["quarantined"] = self.quarantine_recent()
+        return res
+
+    def boot_good(self):
+        """Mark this boot healthy and remember which modules were enabled."""
+        enabled = [m["id"] for m in self.module_list() if m["enabled"]]
+        os.makedirs(self.p("run"), exist_ok=True)
+        with open(self._enabled_snapshot_path(), "w") as f:
+            json.dump({"at": int(time.time()), "enabled": enabled}, f)
+        return self._guard().mark_good()
+
+    def _enabled_snapshot_path(self):
+        return self.p("run", "last_good_modules.json")
+
+    def quarantine_recent(self):
+        """Disable modules that are new since the last healthy boot.
+
+        If nothing is new (the bootloop came from an in-place update, for
+        example), fall back to disabling everything enabled — same choice Magisk
+        makes: booting without modules beats not booting.
+        """
+        snapshot = {}
+        try:
+            with open(self._enabled_snapshot_path()) as f:
+                snapshot = json.load(f)
+        except (OSError, ValueError):
+            pass
+        known = set(snapshot.get("enabled") or [])
+        last_good = snapshot.get("at") or self._guard().last_good()
+
+        suspects = []
+        for m in self.module_list():
+            if not m["enabled"]:
+                continue
+            if m["id"] not in known:
+                suspects.append(m["id"])
+                continue
+            try:
+                ts = int(
+                    time.mktime(time.strptime(m["installed_at"], "%Y-%m-%d %H:%M:%S"))
+                )
+            except (TypeError, ValueError):
+                ts = 0
+            if ts >= last_good:
+                suspects.append(m["id"])
+
+        if not suspects:
+            suspects = [m["id"] for m in self.module_list() if m["enabled"]]
+
+        quarantined = []
+        for mid in suspects:
+            try:
+                self.module_set_enabled(mid, False)
+                quarantined.append(mid)
+            except SystemExit:
+                pass
+        if quarantined:
+            with open(self.p("logs", "quarantine.log"), "a") as f:
+                f.write(
+                    "%s quarantined: %s\n"
+                    % (time.strftime("%Y-%m-%d %H:%M:%S"), ", ".join(quarantined))
+                )
+        return quarantined
+
 
 # ------------------------------------------------------------------ selftest
 
@@ -458,6 +621,70 @@ def selftest():
 
     chk("module remove", st.module_remove("demo2")["removed"])
 
+    # ---- module ecosystem
+    index = os.path.join(tmp, "index.json")
+    with open(index, "w") as f:
+        json.dump(
+            {
+                "modules": [
+                    {
+                        "id": "zipped",
+                        "name": "Zipped",
+                        "version": "9.9",
+                        "versionCode": 99,
+                        "zipUrl": "file://" + zpath,
+                        "sha256": store.sha256_file(zpath),
+                    },
+                    {
+                        "id": "brandnew",
+                        "name": "Brand New",
+                        "version": "1.0",
+                        "versionCode": 1,
+                        "zipUrl": "file://" + zpath,
+                    },
+                ]
+            },
+            f,
+        )
+    st.repo_add("test", "file://" + index)
+    chk("repo registered", len(st.repos()) == 1)
+    refreshed = st.repo_refresh()
+    chk("repo refresh lists entries", len(refreshed["available"]) == 2)
+    chk(
+        "update detected for installed zipped",
+        any(u["id"] == "zipped" for u in refreshed["updates"]),
+    )
+    chk(
+        "not-installed flagged", any(not a["installed"] for a in refreshed["available"])
+    )
+
+    # install from a URL with checksum
+    r = st.module_install_url("file://" + zpath, sha256=store.sha256_file(zpath))
+    chk("install from url", r["id"] == "zipped")
+    chk(
+        "download cache cleaned",
+        not any(f.startswith("download-") for f in os.listdir(st.p("cache"))),
+    )
+
+    # update-all
+    up = st.module_update_all(dry_run=True)
+    chk("update-all dry run reports", isinstance(up["updated"], list))
+
+    # bootloop protection
+    chk("boot counter", st.boot()["boot_count"] >= 1)
+    st.boot_good()
+    chk("boot good resets", st.boot()["boot_count"] == 1)
+    boots = [st.boot() for _ in range(3)]
+    chk("guard trips after limit", any(b.get("tripped") for b in boots))
+    chk("quarantine disables recent", any(b.get("quarantined") for b in boots))
+    chk(
+        "quarantined module disabled",
+        any(m["enabled"] is False for m in st.module_list()),
+    )
+    # a clean boot afterwards must recover
+    st.boot_good()
+    chk("recovery after quarantine", st.boot()["boot_count"] == 1)
+
     shutil.rmtree(tmp, ignore_errors=True)
     print("selftest: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
@@ -510,10 +737,37 @@ def main(argv=None):
     mi.add_argument("flavour", choices=["magisk", "ksu", "ap"])
     mi.add_argument("--from", dest="src", required=True)
 
+    rp = sub.add_parser("repo")
+    rp.add_argument("action", choices=["list", "add", "remove", "refresh"])
+    rp.add_argument("name", nargs="?")
+    rp.add_argument("--url")
+
+    st_ = sub.add_parser("store")
+    st_.add_argument("action", choices=["install", "updates", "update-all", "search"])
+    st_.add_argument("arg", nargs="?")
+    st_.add_argument("--sha256")
+    st_.add_argument("--dry-run", action="store_true")
+
+    bp = sub.add_parser("boot")
+    bp.add_argument("action", choices=["start", "good", "status"])
+    bp.add_argument("--limit", type=int, default=3)
+
+    sub.add_parser("caps")
+    sub.add_parser("health")
+
     a = ap.parse_args(argv)
     if a.cmd == "selftest":
         return selftest()
 
+    try:
+        return _run(ap, a)
+    except (store.ModuleArchiveError, ValueError, OSError) as e:
+        # The manager reads the exit code, so a refusal must not look like success.
+        sys.stderr.write("error: %s\n" % e)
+        return 2
+
+
+def _run(ap, a):
     st = State(a.root)
     if a.cmd == "init":
         st.init()
@@ -544,6 +798,81 @@ def main(argv=None):
             print(json.dumps(st.module_remove(a.arg), indent=2))
     elif a.cmd == "migrate":
         print(json.dumps(st.migrate(a.flavour, a.src), indent=2))
+    elif a.cmd == "repo":
+        if a.action == "list":
+            print(json.dumps(st.repos(), indent=2))
+        elif a.action == "add":
+            if not a.name or not a.url:
+                ap.error("repo add needs NAME and --url URL")
+            print(json.dumps(st.repo_add(a.name, a.url), indent=2))
+        elif a.action == "remove":
+            print(json.dumps(st.repo_remove(a.name), indent=2))
+        elif a.action == "refresh":
+            print(json.dumps(st.repo_refresh(), indent=2))
+    elif a.cmd == "store":
+        if a.action == "install":
+            print(json.dumps(st.module_install_url(a.arg, a.sha256), indent=2))
+        elif a.action == "updates":
+            r = st.repo_refresh()
+            print(
+                json.dumps({"updates": r["updates"], "errors": r["errors"]}, indent=2)
+            )
+        elif a.action == "update-all":
+            print(json.dumps(st.module_update_all(a.dry_run), indent=2))
+        elif a.action == "search":
+            r = st.repo_refresh()
+            q = (a.arg or "").lower()
+            hits = [
+                e
+                for e in r["available"]
+                if q in e["id"].lower()
+                or q in e["name"].lower()
+                or q in (e.get("description") or "").lower()
+            ]
+            print(json.dumps(hits, indent=2))
+    elif a.cmd == "boot":
+        if a.action == "start":
+            print(json.dumps(st.boot(), indent=2))
+        elif a.action == "good":
+            print(json.dumps(st.boot_good(), indent=2))
+        else:
+            g = st._guard()
+            print(
+                json.dumps(
+                    {
+                        "boot_count": g._read_int(g.count_path),
+                        "limit": g.limit,
+                        "last_good_boot": g.last_good(),
+                        "should_quarantine": g.should_quarantine(),
+                    },
+                    indent=2,
+                )
+            )
+    elif a.cmd == "caps":
+        b = st.backend_get()
+        caps = {
+            "grant": b != "userspace",
+            "profile": b == "app_profile",
+            "hide": b == "app_profile",
+            "kpm": b == "kernelpatch",
+            "ephemeral_key": b != "userspace",
+            "zygote_hook": True,
+        }
+        print(json.dumps(caps, indent=2))
+    elif a.cmd == "health":
+        print(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "root": st.root,
+                    "backend": st.backend_get(),
+                    "modules": len(st.module_list()) if os.path.exists(st.db()) else 0,
+                    "grants": len(st.grants()) if os.path.exists(st.db()) else 0,
+                    "repos": len(st.repos()),
+                },
+                indent=2,
+            )
+        )
     return 0
 
 

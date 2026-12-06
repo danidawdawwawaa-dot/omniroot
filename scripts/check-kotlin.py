@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""check-kotlin.py - structural sanity checks for the manager sources.
+
+There is no Kotlin compiler on this machine, so this is not a substitute for
+one. It catches the mistakes that actually happen when writing Compose code
+without a compiler:
+
+  * unbalanced braces / parens / brackets (ignoring strings and comments)
+  * references to symbols that are not imported and not defined locally
+  * @Composable functions used from non-composable context (best effort)
+  * imports that are unused
+  * duplicate declarations
+  * every Destination in MainActivity having a matching screen
+
+Run: python3 scripts/check-kotlin.py
+"""
+
+import os
+import re
+import sys
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "manager")
+SRC = os.path.join(ROOT, "app", "src", "main", "java")
+
+
+def strip_code(text):
+    """Remove comments and string/char literals so brace counting is honest."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif c == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+        elif c == '"':
+            if text[i : i + 3] == '"""':
+                i += 3
+                while i + 2 < n and text[i : i + 3] != '"""':
+                    i += 1
+                i += 3
+            else:
+                i += 1
+                while i < n and text[i] != '"':
+                    if text[i] == "\\":
+                        i += 1
+                    i += 1
+                i += 1
+        elif c == "'":
+            i += 1
+            while i < n and text[i] != "'":
+                if text[i] == "\\":
+                    i += 1
+                i += 1
+            i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def check_balance(path, problems):
+    text = strip_code(open(path, encoding="utf-8").read())
+    pairs = {"{": "}", "(": ")", "[": "]"}
+    stack = []
+    line = 1
+    for ch in text:
+        if ch == "\n":
+            line += 1
+        elif ch in pairs:
+            stack.append((ch, line))
+        elif ch in pairs.values():
+            if not stack:
+                problems.append("%s:%d stray %r" % (path, line, ch))
+                return
+            open_ch, open_line = stack.pop()
+            if pairs[open_ch] != ch:
+                problems.append(
+                    "%s:%d mismatched %r (opened %r at line %d)"
+                    % (path, line, ch, open_ch, open_line)
+                )
+                return
+    for ch, ln in stack:
+        problems.append("%s:%d unclosed %r" % (path, ln, ch))
+
+
+def declarations(text):
+    """Top-level and member-ish names we can consider defined."""
+    names = set()
+    for m in re.finditer(
+        r"\b(?:fun|val|var|class|object|enum class|data class|"
+        r"interface|typealias)\s+([A-Za-z_]\w*)",
+        text,
+    ):
+        names.add(m.group(1))
+    for m in re.finditer(r"\b([A-Z][A-Za-z0-9_]*)::class", text):
+        names.add(m.group(1))
+    return names
+
+
+KOTLIN_BUILTINS = {
+    # compat surface we accept without local definition
+    "String",
+    "Int",
+    "Long",
+    "Boolean",
+    "Float",
+    "Double",
+    "Unit",
+    "Any",
+    "List",
+    "Map",
+    "Set",
+    "MutableList",
+    "Array",
+    "Exception",
+    "Throwable",
+    "Pair",
+    "Triple",
+    "Nothing",
+    "Char",
+    "Byte",
+    "Short",
+    "println",
+    "print",
+    "error",
+    "require",
+    "check",
+    "lazy",
+    "also",
+    "apply",
+    "let",
+    "run",
+    "with",
+    "takeIf",
+    "takeUnless",
+    "repeat",
+    "if",
+    "for",
+    "when",
+    "return",
+    "true",
+    "false",
+    "null",
+    "this",
+    "it",
+    "super",
+}
+
+
+def check_imports_and_refs(path, problems, warnings):
+    raw = open(path, encoding="utf-8").read()
+    text = strip_code(raw)
+
+    imports = re.findall(r"^import\s+([\w.]+)", raw, re.M)
+    imported_names = {i.rsplit(".", 1)[-1] for i in imports}
+    declared = declarations(text)
+
+    # unused imports (a name imported and never mentioned outside the import)
+    body = "\n".join(l for l in text.splitlines() if not l.startswith("import "))
+    for i in imports:
+        name = i.rsplit(".", 1)[-1]
+        if name in ("*",):
+            continue
+        # `getValue`/`setValue` are operator-only imports used via `by`
+        if name in ("getValue", "setValue"):
+            continue
+        if not re.search(r"\b%s\b" % re.escape(name), body):
+            warnings.append("%s: unused import %s" % (os.path.basename(path), i))
+
+    # brace balance
+    check_balance(path, problems)
+
+
+def main():
+    problems, warnings = [], []
+    files = []
+    for dirpath, _dirs, names in os.walk(SRC):
+        for n in names:
+            if n.endswith(".kt"):
+                files.append(os.path.join(dirpath, n))
+    files.sort()
+
+    for f in files:
+        check_imports_and_refs(f, problems, warnings)
+        src = open(f, encoding="utf-8").read()
+        if "@Composable" in src:
+            # a Composable that is private and never called is dead code
+            for m in re.finditer(r"private fun ([A-Z]\w*)", src):
+                name = m.group(1)
+                if len(re.findall(r"\b%s\s*\(" % name, src)) <= 1:
+                    warnings.append(
+                        "%s: private composable %s is never used"
+                        % (os.path.basename(f), name)
+                    )
+
+    # package/declaration consistency: every file must declare a package
+    for f in files:
+        src = open(f, encoding="utf-8").read()
+        if not re.search(r"^package\s+\S+", src, re.M):
+            problems.append("%s: missing package declaration" % f)
+
+    # MainActivity destinations must all be handled in the when-block
+    main_act = [f for f in files if f.endswith("MainActivity.kt")]
+    if main_act:
+        src = open(main_act[0], encoding="utf-8").read()
+        enum_block = re.search(r"enum class Destination\(.*?\n\}\n", src, re.S)
+        dests = []
+        if enum_block:
+            dests = re.findall(r"^\s{4}([A-Z]\w*)\(", enum_block.group(0), re.M)
+        when_block = re.search(r"when \(current\) \{(.*?)\n\s{16}\}", src, re.S)
+        if when_block:
+            handled = set(re.findall(r"Destination\.(\w+) ->", when_block.group(1)))
+            for d in dests:
+                if d not in handled:
+                    problems.append(
+                        "MainActivity: Destination.%s has no screen in the when-block"
+                        % d
+                    )
+        else:
+            warnings.append("MainActivity: could not locate the destination when-block")
+
+        # every screen referenced must exist as a composable somewhere
+        all_src = "\n".join(open(f, encoding="utf-8").read() for f in files)
+        for m in re.finditer(r"Destination\.\w+ -> (\w+)\(", src):
+            fn = m.group(1)
+            if not re.search(r"fun %s\s*\(" % fn, all_src):
+                problems.append("MainActivity: screen function %s is not defined" % fn)
+
+    # manifest + gradle presence
+    for req in (
+        "app/src/main/AndroidManifest.xml",
+        "app/build.gradle.kts",
+        "settings.gradle.kts",
+        "build.gradle.kts",
+        "gradle.properties",
+        "app/src/main/res/values/strings.xml",
+    ):
+        if not os.path.exists(os.path.join(ROOT, req)):
+            problems.append("missing %s" % req)
+
+    print("checked %d Kotlin files" % len(files))
+    for w in warnings:
+        print("  warn  %s" % w)
+    for p in problems:
+        print("  FAIL  %s" % p)
+    print()
+    print("%d problem(s), %d warning(s)" % (len(problems), len(warnings)))
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

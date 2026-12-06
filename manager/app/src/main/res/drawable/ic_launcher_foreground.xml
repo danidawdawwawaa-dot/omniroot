@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive icon foreground: three merging arcs, one per upstream, converging
+     into a single node. Drawn as vectors so there are no binary assets. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Magisk green arc: upper left -->
+    <path
+        android:pathData="M34,30 C24,38 20,47 20,56"
+        android:strokeColor="#00AF9C"
+        android:strokeWidth="7"
+        android:strokeLineCap="round" />
+
+    <!-- KernelSU blue arc: left -->
+    <path
+        android:pathData="M22,62 C22,70 26,78 34,84"
+        android:strokeColor="#3D7BFF"
+        android:strokeWidth="7"
+        android:strokeLineCap="round" />
+
+    <!-- APatch orange arc: right -->
+    <path
+        android:pathData="M74,30 C84,38 88,47 88,56"
+        android:strokeColor="#FF7A2F"
+        android:strokeWidth="7"
+        android:strokeLineCap="round" />
+
+    <!-- merged node -->
+    <path
+        android:pathData="M54,44 m-9,0 a9,9 0 1,0 18,0 a9,9 0 1,0 -18,0"
+        android:fillColor="#6FF7E4" />
+
+    <!-- stem down, the single daemon -->
+    <path
+        android:pathData="M54,53 L54,78"
+        android:strokeColor="#6FF7E4"
+        android:strokeWidth="7"
+        android:strokeLineCap="round" />
+
+    <!-- base bar -->
+    <path
+        android:pathData="M40,84 L68,84"
+        android:strokeColor="#6FF7E4"
+        android:strokeWidth="7"
+        android:strokeLineCap="round" />
+</vector>

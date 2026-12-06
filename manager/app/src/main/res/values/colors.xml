@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="omni_background">#0F1413</color>
+    <color name="omni_primary">#00AF9C</color>
+    <color name="omni_kernel">#3D7BFF</color>
+    <color name="omni_apatch">#FF7A2F</color>
+</resources>

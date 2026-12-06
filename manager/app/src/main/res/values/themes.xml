@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Base is Material3 DayNight; Compose supplies the real palette in
+         ui/Theme.kt. This exists so launch does not flash a mismatched colour. -->
+    <style name="Theme.Omniroot" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">@color/omni_background</item>
+        <item name="android:navigationBarColor">@color/omni_background</item>
+        <item name="android:windowBackground">@color/omni_background</item>
+    </style>
+</resources>

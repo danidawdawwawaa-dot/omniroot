@@ -1,0 +1,166 @@
+package dev.omniroot.manager
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.weight
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import dev.omniroot.manager.ui.ApacheCreditsScreen
+import dev.omniroot.manager.ui.AppsScreen
+import dev.omniroot.manager.ui.ModulesScreen
+import dev.omniroot.manager.ui.OmniIcons
+import dev.omniroot.manager.ui.OmnirootTheme
+import dev.omniroot.manager.ui.SettingsScreen
+import dev.omniroot.manager.ui.StatusScreen
+import dev.omniroot.manager.ui.StoreScreen
+import dev.omniroot.manager.ui.UiMessage
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val client = OmnirootClient()
+        setContent {
+            OmnirootTheme { OmnirootApp(client) }
+        }
+    }
+}
+
+/** Destinations, in the order they appear in the drawer. */
+enum class Destination(
+    val label: String,
+    val hint: String,
+    val icon: ImageVector,
+    val inBottomBar: Boolean,
+) {
+    Status("Status", "Backend, capabilities, boot guard", OmniIcons.Status, true),
+    Modules("Modules", "Installed modules", OmniIcons.Modules, true),
+    Store("Store", "Browse and update modules", OmniIcons.Store, true),
+    Apps("Apps", "Root grants and app profiles", OmniIcons.Apps, true),
+    Settings("Settings", "Backend, repositories, migration", OmniIcons.Settings, false),
+    Credits("Credits", "What this merges, and licences", OmniIcons.Build, false),
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun OmnirootApp(client: OmnirootClient) {
+    var current by remember { mutableStateOf(Destination.Status) }
+    val drawer = rememberDrawerState(DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
+
+    fun notify(msg: UiMessage) {
+        scope.launch {
+            snackbar.showSnackbar(msg.text)
+        }
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawer,
+        drawerContent = {
+            ModalDrawerSheet {
+                Column(Modifier.padding(20.dp)) {
+                    Text(
+                        "omniroot",
+                        fontWeight = FontWeight.Bold,
+                        style = MaterialTheme.typography.headlineSmall,
+                    )
+                    Text(
+                        "Magisk · KernelSU · APatch, merged",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Destination.entries.forEach { d ->
+                    NavigationDrawerItem(
+                        label = { Text(d.label) },
+                        icon = { Icon(d.icon, contentDescription = null, Modifier.size(20.dp)) },
+                        selected = current == d,
+                        onClick = {
+                            current = d
+                            scope.launch { drawer.close() }
+                        },
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                    Text(
+                        d.hint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 56.dp, bottom = 4.dp),
+                    )
+                }
+            }
+        },
+    ) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text(current.label) },
+                    navigationIcon = {
+                        IconButton(onClick = { scope.launch { drawer.open() } }) {
+                            Icon(Icons.Filled.Menu, contentDescription = "Open menu")
+                        }
+                    },
+                )
+            },
+            snackbarHost = { SnackbarHost(snackbar) },
+            bottomBar = {
+                NavigationBar {
+                    Destination.entries.filter { it.inBottomBar }.forEach { d ->
+                        NavigationBarItem(
+                            selected = current == d,
+                            onClick = { current = d },
+                            icon = { Icon(d.icon, contentDescription = null) },
+                            label = { Text(d.label) },
+                        )
+                    }
+                }
+            },
+        ) { padding ->
+            Row(Modifier.fillMaxSize().padding(padding)) {
+                Column(Modifier.weight(1f)) {
+                    when (current) {
+                        Destination.Status -> StatusScreen(client, ::notify)
+                        Destination.Modules -> ModulesScreen(client, ::notify)
+                        Destination.Store -> StoreScreen(client, ::notify)
+                        Destination.Apps -> AppsScreen(client, ::notify)
+                        Destination.Settings -> SettingsScreen(client, ::notify)
+                        Destination.Credits -> ApacheCreditsScreen()
+                    }
+                }
+            }
+        }
+    }
+}

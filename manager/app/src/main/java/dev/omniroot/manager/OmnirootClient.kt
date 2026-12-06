@@ -5,34 +5,42 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
-import java.io.File
 
 /**
- * Client for omnirootd.
+ * Client for omnirootd — the seam between the app and the privilege backend
+ * (ADR-003). Everything the UI needs comes through here, and the JSON shapes
+ * match what `omnirootd` actually emits (verified by scripts/test.sh).
  *
- * This is the seam between the app and the privilege backend (ADR-003). It
- * currently drives the reference daemon over its CLI/JSON contract, which is
- * exactly the contract the real binary must expose. Swapping to binder or the
- * ioctls in kernel/omniroot.h changes only this file.
+ * To go native later, replace `exec()` with binder calls or the ioctls in
+ * kernel/omniroot.h. No other file changes.
  */
 class OmnirootClient(
     private val binary: String = "/data/adb/omniroot/omnirootd",
+    private val stateDir: String = "/data/adb/omniroot",
 ) {
-    sealed class Backend(val id: String) {
-        object AppProfile : Backend("app_profile")   // KernelSU model
-        object KernelPatch : Backend("kernelpatch")  // APatch model
-        object Userspace : Backend("userspace")      // Magisk model
+    // ---------------------------------------------------------------- models
+
+    enum class Backend(val id: String, val label: String, val blurb: String) {
+        AppProfile(
+            "app_profile", "KernelSU model",
+            "Per-app uid/gid/caps/SELinux enforced in the kernel",
+        ),
+        KernelPatch(
+            "kernelpatch", "APatch model",
+            "Kernel binary patched in boot.img; KPM modules available",
+        ),
+        Userspace(
+            "userspace", "Magisk model",
+            "Userspace enforcement — works on any kernel",
+        );
 
         companion object {
-            fun of(id: String): Backend = when (id) {
-                "app_profile" -> AppProfile
-                "kernelpatch" -> KernelPatch
-                else -> Userspace
-            }
+            fun of(id: String): Backend =
+                entries.firstOrNull { it.id == id.trim() } ?: Userspace
         }
     }
 
-    data class Capabilities(
+    data class Caps(
         val grant: Boolean = false,
         val profile: Boolean = false,
         val hide: Boolean = false,
@@ -46,7 +54,10 @@ class OmnirootClient(
         val name: String,
         val version: String,
         val enabled: Boolean,
+        val pendingRemove: Boolean,
         val mountPoints: List<String>,
+        val scripts: List<String>,
+        val installedAt: String,
     )
 
     data class Grant(
@@ -54,25 +65,80 @@ class OmnirootClient(
         val uid: Int,
         val selinux: String,
         val caps: List<String>,
+        val grantedAt: String,
     )
 
-    /** Run one daemon command and return its JSON payload. */
+    data class Repo(val name: String, val url: String, val enabled: Boolean = true)
+
+    data class StoreEntry(
+        val id: String,
+        val name: String,
+        val version: String,
+        val versionCode: Int,
+        val author: String,
+        val description: String,
+        val zip: String?,
+        val installed: Boolean,
+        val installedVersion: String?,
+        val updateAvailable: Boolean,
+        val repo: String,
+    )
+
+    data class BootStatus(
+        val bootCount: Int,
+        val limit: Int,
+        val lastGoodBoot: Long,
+        val shouldQuarantine: Boolean,
+    )
+
+    data class Health(
+        val backend: Backend,
+        val modules: Int,
+        val grants: Int,
+        val repos: Int,
+    )
+
+    class DaemonError(message: String) : Exception(message)
+
+    fun stateDirLabel(): String = stateDir
+    fun binaryLabel(): String = binary
+
+    // ---------------------------------------------------------------- transport
+
     private suspend fun exec(vararg args: String): String = withContext(Dispatchers.IO) {
-        val proc = ProcessBuilder(listOf(binary) + args.toList())
-            .redirectErrorStream(true)
-            .start()
+        val cmd = mutableListOf(binary, "--root", stateDir)
+        cmd += args
+        val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
         val out = proc.inputStream.bufferedReader().use(BufferedReader::readText)
         val code = proc.waitFor()
-        if (code != 0) error("omnirootd ${args.joinToString(" ")} failed ($code): $out")
+        if (code != 0) {
+            throw DaemonError("omnirootd ${args.joinToString(" ")} failed ($code): ${out.trim()}")
+        }
         out
+    }
+
+    private suspend fun execJson(vararg args: String): String = exec(*args).trim()
+
+    // ---------------------------------------------------------------- status
+
+    suspend fun health(): Health {
+        val o = JSONObject(execJson("health"))
+        return Health(
+            backend = Backend.of(o.optString("backend", "userspace")),
+            modules = o.optInt("modules"),
+            grants = o.optInt("grants"),
+            repos = o.optInt("repos"),
+        )
     }
 
     suspend fun backend(): Backend =
         Backend.of(exec("backend", "get").trim())
 
-    suspend fun capabilities(): Capabilities {
-        val o = JSONObject(exec("caps"))
-        return Capabilities(
+    suspend fun setBackend(b: Backend) = exec("backend", "set", b.id).let { }
+
+    suspend fun caps(): Caps {
+        val o = JSONObject(execJson("caps"))
+        return Caps(
             grant = o.optBoolean("grant"),
             profile = o.optBoolean("profile"),
             hide = o.optBoolean("hide"),
@@ -82,63 +148,157 @@ class OmnirootClient(
         )
     }
 
+    suspend fun mountPlan(): String = exec("mount-plan")
+
+    // ---------------------------------------------------------------- modules
+
     suspend fun modules(): List<Module> {
-        val arr = JSONArray(exec("module", "list"))
+        val arr = JSONArray(execJson("module", "list"))
         return (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
             val contract = o.optJSONObject("contract") ?: JSONObject()
-            val mps = contract.optJSONArray("mount_points") ?: JSONArray()
             Module(
                 id = o.getString("id"),
                 name = o.optString("name", o.getString("id")),
                 version = o.optString("version", "?"),
                 enabled = o.optBoolean("enabled", true),
-                mountPoints = (0 until mps.length()).map { mps.getString(it) },
+                pendingRemove = o.optBoolean("pending_remove", false),
+                mountPoints = contract.optJSONArray("mount_points").toStringList(),
+                scripts = contract.optJSONArray("scripts").toStringList(),
+                installedAt = o.optString("installed_at", ""),
             )
         }
     }
 
-    suspend fun setModuleEnabled(id: String, enabled: Boolean) {
-        exec("module", if (enabled) "enable" else "disable", id)
-    }
+    suspend fun setModuleEnabled(id: String, enabled: Boolean) =
+        exec("module", if (enabled) "enable" else "disable", id).let { }
 
     suspend fun removeModule(id: String) = exec("module", "remove", id).let { }
 
     suspend fun installModule(path: String) = exec("module", "install", path).let { }
 
+    // ---------------------------------------------------------------- grants
+
     suspend fun grants(): List<Grant> {
-        val arr = JSONArray(exec("grants"))
+        val arr = JSONArray(execJson("grants"))
         return (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
             val prof = o.optJSONObject("profile") ?: JSONObject()
-            val caps = prof.optJSONArray("caps") ?: JSONArray()
             Grant(
                 pkg = o.getString("package"),
-                uid = o.getInt("uid"),
+                uid = o.optInt("uid"),
                 selinux = prof.optString("selinux", ""),
-                caps = (0 until caps.length()).map { caps.getString(it) },
+                caps = prof.optJSONArray("caps").toStringList(),
+                grantedAt = o.optString("granted_at", ""),
             )
         }
     }
 
     suspend fun grant(pkg: String, uid: Int, selinux: String, caps: List<String>) {
-        // ADR-004: authorisation is by package + signer, not a typed key.
+        // ADR-004: authorisation is by package + signer, never a typed key.
         val profile = JSONObject()
             .put("selinux", selinux)
             .put("caps", JSONArray(caps))
-        exec("grant", "--pkg", pkg, "--uid", uid.toString(),
-             "--profile", profile.toString())
+        exec("grant", "--pkg", pkg, "--uid", uid.toString(), "--profile", profile.toString())
     }
 
     suspend fun revoke(pkg: String) = exec("revoke", "--pkg", pkg).let { }
 
-    suspend fun mountPlan(): String = exec("mount-plan")
+    // ---------------------------------------------------------------- store
+
+    suspend fun repos(): List<Repo> {
+        val arr = JSONArray(execJson("repo", "list"))
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            Repo(
+                name = o.getString("name"),
+                url = o.optString("url", ""),
+                enabled = o.optBoolean("enabled", true),
+            )
+        }
+    }
+
+    suspend fun addRepo(name: String, url: String) =
+        exec("repo", "add", name, "--url", url).let { }
+
+    suspend fun removeRepo(name: String) = exec("repo", "remove", name).let { }
+
+    suspend fun refreshStore(): List<StoreEntry> {
+        val o = JSONObject(execJson("repo", "refresh"))
+        val arr = o.optJSONArray("available") ?: JSONArray()
+        return (0 until arr.length()).map { i ->
+            val e = arr.getJSONObject(i)
+            StoreEntry(
+                id = e.getString("id"),
+                name = e.optString("name", e.getString("id")),
+                version = e.optString("version", "?"),
+                versionCode = e.optInt("versionCode"),
+                author = e.optString("author", ""),
+                description = e.optString("description", ""),
+                zip = e.optString("zip", "").takeIf { it.isNotBlank() },
+                installed = e.optBoolean("installed", false),
+                installedVersion = e.optString("installed_version", "").takeIf { it.isNotBlank() },
+                updateAvailable = e.optBoolean("update_available", false),
+                repo = e.optString("repo", ""),
+            )
+        }
+    }
+
+    suspend fun storeErrors(): List<String> {
+        val o = JSONObject(execJson("repo", "refresh"))
+        val arr = o.optJSONArray("errors") ?: JSONArray()
+        return (0 until arr.length()).map {
+            arr.getJSONObject(it).optString("error", "unknown error")
+        }
+    }
+
+    suspend fun installFromStore(url: String, sha256: String? = null): String {
+        val args = mutableListOf("store", "install", url)
+        if (!sha256.isNullOrBlank()) {
+            args += "--sha256"
+            args += sha256
+        }
+        return exec(*args.toTypedArray())
+    }
+
+    suspend fun updates(): List<StoreEntry> =
+        refreshStore().filter { it.updateAvailable }
+
+    suspend fun updateAll(dryRun: Boolean = false): String {
+        val args = mutableListOf("store", "update-all")
+        if (dryRun) args += "--dry-run"
+        return exec(*args.toTypedArray())
+    }
+
+    suspend fun search(query: String): List<StoreEntry> {
+        val q = query.trim()
+        return refreshStore().filter {
+            q.isEmpty() ||
+                it.id.contains(q, true) ||
+                it.name.contains(q, true) ||
+                it.description.contains(q, true)
+        }
+    }
+
+    // ---------------------------------------------------------------- boot guard
+
+    suspend fun bootStatus(): BootStatus {
+        val o = JSONObject(execJson("boot", "status"))
+        return BootStatus(
+            bootCount = o.optInt("boot_count"),
+            limit = o.optInt("limit", 3),
+            lastGoodBoot = o.optLong("last_good_boot"),
+            shouldQuarantine = o.optBoolean("should_quarantine"),
+        )
+    }
+
+    suspend fun markBootGood() = exec("boot", "good").let { }
 
     suspend fun migrate(flavour: String, from: String): String =
         exec("migrate", flavour, "--from", from)
+}
 
-    suspend fun stateExists(): Boolean =
-        withContext(Dispatchers.IO) { File("/data/adb/omniroot/grants.db").exists() }
-
-    suspend fun init(): String = exec("init")
+private fun JSONArray?.toStringList(): List<String> {
+    if (this == null) return emptyList()
+    return (0 until length()).map { optString(it, "") }.filter { it.isNotEmpty() }
 }

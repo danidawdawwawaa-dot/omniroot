@@ -3,6 +3,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 ROOT="$PWD"
+export ROOT   # python heredocs below read it via os.environ
 TMP="${TMPDIR:-/tmp}/omniroot-test.$$"
 mkdir -p "$TMP"
 trap 'rm -rf "$TMP"' EXIT
@@ -79,15 +80,126 @@ echo "== reject non-boot images =="
 check "rejects random bytes" "! $P inspect /etc/hostname"
 check "rejects vendor_boot"  "printf 'VNDRBOOT' > '$TMP/vb.img'; ! $P inspect '$TMP/vb.img'"
 
-echo "== userspace daemon =="
+echo "== module ecosystem =="
+if [ -f "$ROOT/userspace/omnirootd/store.py" ]; then
+  check "store self-test" "python3 $ROOT/userspace/omnirootd/store.py"
+fi
 if [ -f "$ROOT/userspace/omnirootd/omnirootd.py" ]; then
   check "daemon self-test" "python3 $ROOT/userspace/omnirootd/omnirootd.py selftest"
 fi
+
+echo "== daemon cli surface =="
+S="$TMP/cli"
+python3 "$ROOT/userspace/omnirootd/omnirootd.py" --root "$S" init >/dev/null 2>&1 \
+  && ok "cli init" || bad "cli init"
+check "cli health" "python3 $ROOT/userspace/omnirootd/omnirootd.py --root '$S' health"
+check "cli caps"   "python3 $ROOT/userspace/omnirootd/omnirootd.py --root '$S' caps"
+check "cli repo add" "python3 $ROOT/userspace/omnirootd/omnirootd.py --root '$S' repo add t --url file:///dev/null"
+check "cli boot status" "python3 $ROOT/userspace/omnirootd/omnirootd.py --root '$S' boot status"
+check "cli boot good"   "python3 $ROOT/userspace/omnirootd/omnirootd.py --root '$S' boot good"
+
+echo "== refusals exit non-zero =="
+printf 'not a zip' > "$TMP/bad.zip"
+if python3 "$ROOT/userspace/omnirootd/omnirootd.py" --root "$S" store install \
+     "file://$TMP/bad.zip" >/dev/null 2>&1; then
+  bad "bad zip rejected"
+else
+  ok "bad zip rejected (exit != 0)"
+fi
+if python3 "$ROOT/userspace/omnirootd/omnirootd.py" --root "$S" store install \
+     "file://$TMP/bad.zip" --sha256 "$(printf '0%.0s' {1..64})" >/dev/null 2>&1; then
+  bad "bad checksum rejected"
+else
+  ok "bad checksum rejected (exit != 0)"
+fi
+
+echo "== store lifecycle end to end =="
+python3 - "$TMP" <<'PY'
+import hashlib, json, os, subprocess, sys, zipfile
+tmp = sys.argv[1]
+root = os.path.join(tmp, "lifecycle")
+mods = os.path.join(tmp, "mods")
+os.makedirs(mods, exist_ok=True)
+D = os.path.join(os.environ["ROOT"], "userspace/omnirootd/omnirootd.py")
+
+def run(*args, expect=0):
+    p = subprocess.run([sys.executable, D, "--root", root, *args],
+                       capture_output=True, text=True)
+    if p.returncode != expect:
+        raise SystemExit("cmd %s exited %d: %s" % (args, p.returncode, p.stderr))
+    return p.stdout
+
+def mkzip(path, mid, ver, code, files):
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("module.prop",
+                   "id=%s\nname=%s\nversion=%s\nversionCode=%d\n" % (mid, mid, ver, code))
+        for n, b in files.items():
+            z.writestr(n, b)
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+z1 = os.path.join(mods, "a.zip")
+h1 = mkzip(z1, "moda", "1.0", 10, {"system/etc/a.conf": "1\n"})
+index = os.path.join(mods, "index.json")
+json.dump({"modules": [{"id": "moda", "name": "Mod A", "version": "1.0",
+                        "versionCode": 10, "zipUrl": "file://" + z1, "sha256": h1}]},
+          open(index, "w"))
+
+run("init")
+run("repo", "add", "t", "--url", "file://" + index)
+refresh = json.loads(run("repo", "refresh"))
+assert len(refresh["available"]) == 1, refresh
+assert refresh["updates"] == [], refresh
+print("  ok   repo refresh sees 1 module")
+
+run("store", "install", "file://" + z1, "--sha256", h1)
+mods_list = json.loads(run("module", "list"))
+assert [m["id"] for m in mods_list] == ["moda"], mods_list
+print("  ok   install from store")
+
+# publish a newer version
+h2 = mkzip(z1, "moda", "2.0", 20, {"system/etc/a.conf": "2\n"})
+json.dump({"modules": [{"id": "moda", "name": "Mod A", "version": "2.0",
+                        "versionCode": 20, "zipUrl": "file://" + z1, "sha256": h2}]},
+          open(index, "w"))
+updates = json.loads(run("store", "updates"))["updates"]
+assert len(updates) == 1 and updates[0]["version"] == "2.0", updates
+print("  ok   update detected (1.0 -> 2.0)")
+
+res = json.loads(run("store", "update-all"))
+assert res["updated"] and not res["failed"], res
+after = json.loads(run("module", "list"))
+assert after[0]["version"] == "2.0", after
+print("  ok   update-all applied 2.0")
+
+# bootloop guard
+run("boot", "good")
+for _ in range(3):
+    out = json.loads(run("boot", "start"))
+assert out["tripped"], out
+assert out["quarantined"], out
+disabled = json.loads(run("module", "list"))
+assert all(not m["enabled"] for m in disabled), disabled
+print("  ok   bootloop guard quarantined the module")
+
+run("boot", "good")
+assert json.loads(run("boot", "status"))["boot_count"] == 0
+print("  ok   recovery after quarantine")
+PY
+if [ $? -eq 0 ]; then pass=$((pass+6)); else fail=$((fail+1)); fi
 
 echo "== module converter =="
 if [ -f "$ROOT/modules/convert.py" ]; then
   check "converter self-test" "python3 $ROOT/modules/convert.py --selftest"
 fi
+
+echo "== manager app (structural) =="
+check "kotlin structural check" "python3 $ROOT/scripts/check-kotlin.py"
+check "manifest parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/AndroidManifest.xml')\""
+check "app icon vector parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/res/drawable/ic_launcher_foreground.xml')\""
+check "adaptive icon parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml')\""
+check "manifest declares MainActivity" "rg -q 'MainActivity' '$ROOT/manager/app/src/main/AndroidManifest.xml'"
+check "gradle declares compose" "rg -q 'compose = true' '$ROOT/manager/app/build.gradle.kts'"
+check "gradle has icons-extended" "rg -q 'material-icons-extended' '$ROOT/manager/app/build.gradle.kts'"
 
 echo
 echo "----------------------------------------"

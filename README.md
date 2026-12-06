@@ -3,12 +3,12 @@
 A root solution that merges the best of **Magisk**, **KernelSU** and **APatch**
 into one coherent project, instead of three forks that fight over `/data/adb`.
 
-**Status: design + working userspace tooling.** No flashable image. See
-[`docs/scope.md`](docs/scope.md) for exactly what is and is not done.
+**Status: design + working userspace tooling + full module ecosystem.** No
+flashable image. See [`docs/scope.md`](docs/scope.md) for exactly what is done.
 
 ```
 $ ./scripts/test.sh
-passed 33, failed 0
+passed 55, failed 0
 ```
 
 ## The idea in one paragraph
@@ -25,21 +25,38 @@ can support; the manager does not care which.
 | `kernelpatch` | APatch: kernel binary patched, KPM loadable | arm64 kernel 3.18 – 6.12 with `CONFIG_KALLSYMS=y` |
 | `userspace` | Magisk: daemon-only enforcement | anything else, always works |
 
-## What is taken from each
+## The manager app
 
-**Magisk** — module ecosystem and mount engine; built-in Zygisk; patch-any-image
-ergonomics; clean reversibility.
+Material 3, navigation drawer **and** bottom bar, dark/light palette derived from
+the three upstreams, adaptive vector launcher icon (no binary assets).
 
-**KernelSU** — per-app App Profile enforced in-kernel (the correct security
-model); root invisible to non-granted apps by construction; LKM mode for
-OTA-friendly installs; the best manager UX.
+| Screen | What it does |
+|---|---|
+| **Status** | Which backend this device got, its real capabilities, bootloop guard state, live mount plan |
+| **Modules** | Installed modules with enable/disable, mount points, script counts |
+| **Store** | Browse module repositories, search, install, per-module update, update-all |
+| **Apps** | Root grants with uid, SELinux context, capabilities, revoke |
+| **Settings** | Switch backend, manage repositories, migrate from Magisk/KernelSU/APatch |
+| **Credits** | Provenance and licence split, per feature |
 
-**APatch** — no kernel source needed (patch the kernel inside `boot.img`);
-KPM kernel modules with inline and syscall-table hooks; SELinux bypass without
-editing SELinux context; widest kernel range.
+The app talks to the daemon over one JSON contract
+(`OmnirootClient.kt`). To go native, replace `exec()` with binder calls or the
+ioctls in `kernel/omniroot.h` — no other file changes.
 
-**Rejected** — APatch's user-chosen SuperKey (replaced with a per-boot ephemeral
-secret), three separate daemons, metamodules as a prerequisite.
+## Module ecosystem
+
+Full Magisk-compatible lifecycle, not a stub:
+
+- **Repository indexes** — any `modules.json` shape (`modules[]`, `zipUrl` /
+  `download` / `zip` aliases, `sha256`, `versionCode`), cached per repo
+- **Install safety** — size caps, zip-bomb guard, path-traversal rejection,
+  `module.prop` validation, id whitelist, mandatory SHA-256 verification
+- **Updates** — `versionCode`-aware comparison, per-module and update-all
+- **Bootloop protection** — counts boots, snapshots the enabled set at each
+  healthy boot, quarantines new/updated modules after N failures, logs it
+- **Mount planning** — overlay vs stacked-overlay per mount point, conflict
+  detection, no metamodule required (ADR-002)
+- **Migration** — import modules and root grants from Magisk, KernelSU or APatch
 
 ## What actually runs today
 
@@ -52,17 +69,16 @@ secret), three separate daemons, metamodules as a prerequisite.
 ./patch/omniroot-patch.py patch   boot.img -o patched.img
 ./patch/omniroot-patch.py verify  patched.img
 
-# the daemon's contract: grants, modules, mount planning, migration
-./userspace/omnirootd/omnirootd.py selftest
+# module ecosystem
 ./userspace/omnirootd/omnirootd.py --root /tmp/st init
-./userspace/omnirootd/omnirootd.py --root /tmp/st module install ./some-module.zip
-./userspace/omnirootd/omnirootd.py --root /tmp/st mount-plan
-./userspace/omnirootd/omnirootd.py --root /tmp/st migrate magisk --from /mnt/data/adb/magisk
+./userspace/omnirootd/omnirootd.py --root /tmp/st repo add alt \
+      --url https://raw.githubusercontent.com/Magisk-Modules-Alt-Repo/json/main/modules.json
+./userspace/omnirootd/omnirootd.py --root /tmp/st repo refresh
+./userspace/omnirootd/omnirootd.py --root /tmp/st store updates
+./userspace/omnirootd/omnirootd.py --root /tmp/st store update-all
+./userspace/omnirootd/omnirootd.py --root /tmp/st boot start   # bootloop guard
 
-# bring an upstream module onto omniroot (reports what changed and why)
-./modules/convert.py ./extracted-module -o ./converted
-
-# full test suite, no device required
+# the whole suite, no device required
 ./scripts/test.sh
 ```
 
@@ -71,26 +87,27 @@ secret), three separate daemons, metamodules as a prerequisite.
 ```
 docs/      design.md · decisions.md (ADRs) · scope.md · merging.md
 patch/     boot image inspector/patcher + backend selection (runs on a PC)
-userspace/ omnirootd reference daemon: grants, modules, mount plan, migrate
+userspace/ omnirootd reference daemon + store.py (repos, safety, boot guard)
 kernel/    ABI contract (omniroot.h) + per-backend build notes
-manager/   Kotlin/Compose manager skeleton wired to the daemon contract
+manager/   Kotlin/Compose app: drawer + bottom nav, 6 screens, adaptive icon
 modules/   converter from Magisk/KernelSU/APatch modules
-scripts/   synthetic boot image builder + test suite
+scripts/   test suite + Kotlin structural checker + synthetic boot images
 toolchain/ what a device build needs
 ```
 
-## The honest gap
+## The honest gaps
 
-`kernel/` is an ABI contract with build notes, not compiled code. KPM and SUSFS
-are kernel C that needs a matching kernel tree, NDK, and a device that can be
-bricked. `docs/scope.md` estimates 6–12 months for one experienced root developer
-to reach a device-booting release, and lists the exact six steps.
-
-Everything in the left column of that table — image patching, backend prediction,
-grants, module lifecycle, mount planning, migration, module conversion — is
-working and tested here.
+1. **`kernel/` is not compiled.** KPM/SUSFS are kernel C needing a matching
+   kernel tree, NDK and a brickable device. `docs/scope.md` estimates 6–12 months
+   for one experienced root developer and lists the six steps.
+2. **The app is not built.** No Gradle/Android SDK on the machine it was written
+   on. `scripts/check-kotlin.py` verifies structure (brace balance, imports,
+   every destination wired to a screen, no dead composables), and the XML all
+   parses — but that is not a compile. First real build is the next step on a
+   machine with the SDK.
 
 ## Licence
 
 Kernel parts GPL-2.0-only; everything else GPL-3.0-or-later. Mirrors upstream
 provenance (KernelSU's split; APatch and Magisk are GPL-3.0).
+

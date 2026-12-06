@@ -1,35 +1,70 @@
-# Omniroot Manager (Compose skeleton)
+# Omniroot Manager
 
-Shows the merged manager surface: one app that manages Magisk-style modules,
-KernelSU-style App Profiles and APatch-style KPMs, and displays which backend
-this device got.
+Material 3 app, one surface for all three root models.
 
-Not buildable here (needs Gradle + Android SDK), but the contract to `omnirootd`
-is real: every screen below reads the same JSON the daemon emits.
+## Screens and navigation
 
-## Files
+- **Bottom bar** — Status, Modules, Store, Apps (the four used constantly)
+- **Drawer** — everything above plus Settings and Credits, each with a one-line
+  hint so the drawer is self-explanatory
+- **Snackbar** — every daemon failure surfaces as a message; nothing fails silently
 
-- `app/build.gradle.kts` — Kotlin + Compose + no exotic deps
-- `app/src/main/AndroidManifest.xml`
-- `app/src/main/java/dev/omniroot/manager/MainActivity.kt`
-- `app/src/main/java/dev/omniroot/manager/OmnirootClient.kt` — the daemon client
-- `app/src/main/java/dev/omniroot/manager/Screens.kt` — Home / Modules / Apps / KPM
+| Screen | Content |
+|---|---|
+| Status | backend chip (colour-coded per upstream), capability matrix, health counters, bootloop guard card with "mark this boot healthy", live mount plan |
+| Modules | per-module card: status dot, version/mount/script chips, enable switch |
+| Store | search field, refresh, update-all, per-repo entries with installed/update/chip state |
+| Apps | grants with uid, SELinux, caps, revoke button |
+| Settings | backend radio group with descriptions, repository add/remove, migration from Magisk/KernelSU/APatch, about |
+| Credits | provenance table and licence split |
 
-## Where the real work goes
+## Design
 
-`OmnirootClient` is the only file that needs replacing to talk to the real
-kernel: it currently shells out to the daemon binary and parses JSON, which is
-exactly what the reference `omnirootd` emits. Swap the transport for binder or
-the ioctls in `kernel/omniroot.h` and the UI does not change.
+`ui/Theme.kt` derives the palette from the three upstreams: Magisk green
+`#00AF9C` (primary), KernelSU blue `#3D7BFF` (secondary), APatch orange `#FF7A2F`
+(tertiary), with a dark teal node `#6FF7E4` for the merge itself. `backendColor()`
+returns the matching colour for a backend id so the Status screen reads at a
+glance.
 
-## Screens
+The launcher icon is an adaptive vector (no PNGs): three arcs in the upstream
+colours converging on one node — the merge, literally.
 
-| Screen | Backed by | Provenance |
-|---|---|---|
-| Home — backend, kernel, Zygisk state | `omnirootd backend get`, `/health` | new |
-| Modules — install/enable/disable/remove | `omnirootd module list` | Magisk contract |
-| Apps — per-app uid/gid/caps/SELinux | `omnirootd grants` | KernelSU App Profile |
-| KPM — load/unload kernel modules | `omnirootd` + `OMNIROOT_IOC_KPM_LOAD` | APatch KPM |
-| Migrate — import from magisk/ksu/ap | `omnirootd migrate` | new |
+## Architecture
 
-Deliberately absent: a SuperKey field. That is ADR-004.
+```
+MainActivity.kt        drawer + bottom bar + snackbar shell, Destination enum
+OmnirootClient.kt      the only file that talks to omnirootd (JSON contract)
+ui/Theme.kt            colour scheme + backendColor()
+ui/OmniIcons.kt        single source of iconography
+ui/Components.kt       Chip, DetailRow, SectionHeader, StatusDot, EmptyState
+ui/StatusAndModules.kt Status + Modules screens
+ui/StoreAndApps.kt     Store + Apps screens
+ui/SettingsScreen.kt   backend, repos, migration, about
+ui/CreditsScreen.kt    provenance
+```
+
+## Building
+
+```bash
+# needs Android SDK 35 + JDK 17 (not installed on the machine this was written on)
+cd manager
+gradle wrapper --gradle-version 8.9   # once
+./gradlew :app:assembleDebug
+```
+
+`minSdk 30` because the LKM/init_boot paths need Android 11+. The daemon binary
+is expected at `/data/adb/omniroot/omnirootd`; the app shells out to it with
+`--root /data/adb/omniroot`. Replace `OmnirootClient.exec()` with binder or the
+ioctls in `kernel/omniroot.h` to drop the process hop.
+
+## Verifying without a compile
+
+```bash
+python3 ../scripts/check-kotlin.py
+```
+
+Checks brace/paren balance (string- and comment-aware), unused imports, dead
+private composables, that every `Destination` has a screen in the `when` block,
+that every referenced screen function exists, and that the gradle/manifest/res
+files are present. All XML is parsed too. It is not a compiler — the first real
+`./gradlew assembleDebug` is still required.
