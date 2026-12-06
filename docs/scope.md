@@ -11,9 +11,10 @@
   (repository indexes, verified install, updates, bootloop quarantine, activity
   log).
 - A **manager app** (Kotlin/Compose): seven screens, drawer + bottom bar,
-  adaptive vector icon, boot receiver. Structurally verified and XML-parsed, but
-  **not compiled** — no Kotlin compiler or Android SDK on the machine it was
-  written on.
+  adaptive vector icon, boot receiver. It **compiles** with the real Kotlin
+  compiler, Android platform jar and Compose compiler plugin
+  (`scripts/check-compile.sh`, 117 classes), but is **not packaged into an APK** —
+  no Android SDK, so no aapt2/DEX/packaging on the machine it was written on.
 
 ## Is not
 

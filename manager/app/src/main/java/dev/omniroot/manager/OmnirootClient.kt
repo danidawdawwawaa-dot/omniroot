@@ -326,7 +326,7 @@ class OmnirootClient(
         return (0 until arr.length()).map { i ->
             val o = arr.getJSONObject(i)
             val extra = o.keys().asSequence()
-                .filter { it !in ("at", "ts", "kind") }
+                .filter { it !in setOf("at", "ts", "kind") }
                 .map { k ->
                     val v = o.optString(k, "")
                     if (v.isBlank()) null else "$k=$v"

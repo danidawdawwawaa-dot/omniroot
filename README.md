@@ -9,6 +9,9 @@ flashable image. See [`docs/scope.md`](docs/scope.md) for exactly what is done.
 ```
 $ ./scripts/test.sh
 passed 61, failed 0
+
+$ COMPILE=1 ./scripts/test.sh        # also really compiles the manager app
+passed 62, failed 0
 ```
 
 ## The idea in one paragraph
@@ -100,7 +103,7 @@ kernel/    ABI contract (omniroot.h) + per-backend build notes
 manager/   Kotlin/Compose app: drawer + bottom nav, 7 screens, adaptive icon
 modules/   converter from Magisk/KernelSU/APatch modules
 scripts/   test suite + Kotlin structural checker + daemon/app contract checker
-           + synthetic boot images
+           + real-compile script + synthetic boot images
 toolchain/ what a device build needs
 ```
 
@@ -109,11 +112,14 @@ toolchain/ what a device build needs
 1. **`kernel/` is not compiled.** KPM/SUSFS are kernel C needing a matching
    kernel tree, NDK and a brickable device. `docs/scope.md` estimates 6–12 months
    for one experienced root developer and lists the six steps.
-2. **The app is not built.** No Gradle/Android SDK on the machine it was written
-   on. `scripts/check-kotlin.py` verifies structure (brace balance, imports,
-   every destination wired to a screen, no dead composables), and the XML all
-   parses — but that is not a compile. First real build is the next step on a
-   machine with the SDK.
+2. **The app is not built into an APK.** There is no Android SDK or Gradle on the
+   machine it was written on, so there is no `aapt2`, no DEX, no packaging.
+   Everything that a build actually validates in *code* is covered though: the
+   app genuinely compiles with the real Kotlin compiler against the real Android
+   platform jar, the real Compose/AndroidX jars and the real Compose compiler
+   plugin — 117 classes from 11 files, verified by `scripts/check-compile.sh`.
+   That found two real bugs a structural checker passed. The remaining step to an
+   APK is `./gradlew :app:assembleDebug` on a machine with the SDK.
 
 ## Licence
 

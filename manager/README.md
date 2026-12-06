@@ -65,21 +65,33 @@ ioctls in `kernel/omniroot.h` to drop the process hop.
 ```bash
 python3 ../scripts/check-kotlin.py     # structure of the Kotlin
 python3 ../scripts/check-contract.py   # daemon JSON vs what this client parses
+../scripts/check-compile.sh            # a REAL compile (see below)
 ```
 
-`check-kotlin.py` checks brace/paren balance (string- and comment-aware), unused
-imports, dead private composables, that every `Destination` has a screen in the
-`when` block, that every referenced screen function exists, that the
-gradle/manifest/res files are present, that every `android:name` in the manifest
-resolves to a real Kotlin class (a declared receiver with no class is an
-install-time crash), and that every permission used in code is declared.
+**`check-compile.sh` actually compiles the app.** No Android SDK is needed: it
+fetches the Kotlin compiler, the Android platform 35 jar and the Compose/AndroidX
+jars once into `~/.cache/omniroot-toolchain` (~340 MB), then runs `kotlinc` with
+the Compose compiler plugin over every source file. 117 classes from 11 files.
+It caught two real bugs that all the static checks passed:
+
+- `it !in ("a", "b")` on a `Sequence<String>` — a tuple is not a set
+- `import androidx.compose.foundation.layout.weight` — `weight` is a `RowScope`
+  member, not an importable top-level function
+
+What a real compile cannot cover: `aapt2` resource compilation, DEX, APK
+packaging, manifest merging. For those, `./gradlew :app:assembleDebug` with the
+SDK installed is still required.
+
+`check-kotlin.py` is the fast structural pass (no downloads): brace/paren
+balance (string- and comment-aware), unused imports, dead private composables,
+every `Destination` wired to a screen, every referenced screen function defined,
+gradle/manifest/res files present, every `android:name` in the manifest resolving
+to a real Kotlin class (a declared receiver with no class is an install-time
+crash), and every permission used in code being declared.
 
 `check-contract.py` is the important one for `OmnirootClient.kt`: it runs the
 real daemon and asserts every field this client reads is actually emitted. A
 renamed key would otherwise compile fine and silently render as `0` or `""` —
 `optString("versionCode")` on a daemon emitting `version_code` gives no error,
-just an empty screen. Both scripts are negative-tested: breaking the thing they
+just an empty screen. All three are negative-tested: breaking the thing they
 check makes them fail.
-
-Neither is a compiler — the first real `./gradlew assembleDebug` is still
-required.

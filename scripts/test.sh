@@ -212,6 +212,18 @@ fi
 
 echo "== manager app (structural) =="
 check "kotlin structural check" "python3 $ROOT/scripts/check-kotlin.py"
+# A real compile needs a ~200 MB toolchain download. Enabled with COMPILE=1 so
+# the default run stays fast and works offline.
+if [ "${COMPILE:-0}" = "1" ]; then
+  if bash "$ROOT/scripts/check-compile.sh" >"$TMP/compile.log" 2>&1; then
+    ok "app really compiles ($(rg -o 'COMPILE OK: [0-9]+ classes' "$TMP/compile.log" | head -1))"
+  else
+    bad "app compile"
+    tail -15 "$TMP/compile.log" | sed 's/^/       /'
+  fi
+else
+  echo "  skip app compile (set COMPILE=1 to run it; needs a toolchain download)"
+fi
 check "manifest parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/AndroidManifest.xml')\""
 check "app icon vector parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/res/drawable/ic_launcher_foreground.xml')\""
 check "adaptive icon parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml')\""
