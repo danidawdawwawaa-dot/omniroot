@@ -36,7 +36,7 @@ android {
     }
     // With Kotlin 2.x the Compose compiler is the org.jetbrains.kotlin.plugin.compose
     // Gradle plugin (see plugins {}), NOT composeOptions. Setting
-    // kotlinCompilerExtensionVersion here is rejected by AGP 8.7 + Kotlin 2.
+    // kotlinCompilerExtensionVersion here is rejected by AGP with Kotlin 2.
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

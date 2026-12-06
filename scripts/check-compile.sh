@@ -167,6 +167,19 @@ if [ ! -f "$PLUGIN" ]; then
   exit 1
 fi
 
+# The Gradle file is what someone will actually build with. If it declares a
+# different Kotlin version than the one verified here, the verification is
+# meaningless for them, so fail loudly.
+GRADLE_KOTLIN=$(sed -n 's/.*org\.jetbrains\.kotlin\.android.*version "\([0-9.]*\)".*/\1/p' \
+  "$ROOT/manager/build.gradle.kts" | head -1)
+if [ -n "$GRADLE_KOTLIN" ] && [ "$GRADLE_KOTLIN" != "$KOTLIN_VERSION" ]; then
+  echo "== manager/build.gradle.kts declares Kotlin $GRADLE_KOTLIN but this"
+  echo "   script verified $KOTLIN_VERSION - rebuild with KOTLIN_VERSION=$GRADLE_KOTLIN"
+  echo "   or update the Gradle file. Refusing to claim a compile that does not"
+  echo "   match what the project builds with."
+  exit 1
+fi
+
 echo "== compiling $(find "$SRC" -name '*.kt' | wc -l) Kotlin files =="
 rm -rf "$OUT" && mkdir -p "$OUT"
 # shellcheck disable=SC2046
