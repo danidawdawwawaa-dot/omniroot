@@ -49,21 +49,82 @@ fun StatusScreen(
     var plan by remember { mutableStateOf("") }
     var boot by remember { mutableStateOf<OmnirootClient.BootStatus?>(null) }
     var loading by remember { mutableStateOf(true) }
+    var missing by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     suspend fun reload() {
         loading = true
+        missing = null
         runCatching {
             health = client.health()
             backend = health!!.backend
             caps = client.caps()
             plan = client.mountPlan()
             boot = client.bootStatus()
-        }.onFailure { onMessage(UiMessage(it.message ?: "daemon unreachable", true)) }
+        }.onFailure {
+            // DaemonMissing means omniroot is not on this device at all. Closing
+            // the loop with an explicit screen is the difference between "the app
+            // is broken" and "the app is fine, the daemon is not installed yet".
+            if (it is OmnirootClient.DaemonMissing) {
+                missing = it.message
+            } else {
+                onMessage(UiMessage(it.message ?: "daemon unreachable", true))
+            }
+        }
         loading = false
     }
 
     LaunchedEffect(Unit) { reload() }
+
+    missing?.let { reason ->
+        LazyColumn(
+            modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            item {
+                Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                )) {
+                    Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("omniroot is not installed", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "The manager talks to the omnirootd daemon, and it is not on " +
+                                "this device yet. Nothing is broken — there is no root " +
+                                "backend to talk to.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Text(
+                            reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SectionHeader("What to do")
+                        Text(
+                            "1. Patch a boot image with omniroot-patch and flash it:\n" +
+                                "   ./patch/omniroot-patch.py patch boot.img -o patched.img\n" +
+                                "2. Or install the userspace daemon where the app can reach it:\n" +
+                                "   " + client.binaryLabel() + "\n" +
+                                "3. Come back and pull to refresh.",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        )
+                        DetailRow("State directory", client.stateDirLabel())
+                        FilledTonalButton(onClick = { scope.launch { reload() } }) {
+                            Text("Check again")
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
 
     LazyColumn(
         modifier.fillMaxSize(),

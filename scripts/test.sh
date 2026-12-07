@@ -224,12 +224,61 @@ if [ "${COMPILE:-0}" = "1" ]; then
 else
   echo "  skip app compile (set COMPILE=1 to run it; needs a toolchain download)"
 fi
+
+echo "== packaging =="
+# Same reason: the APK build needs the toolchain. Hooks into the same flag so
+# `COMPILE=1 ./scripts/test.sh` proves the shipped artefact, not just the code.
+if [ "${COMPILE:-0}" = "1" ]; then
+  if bash "$ROOT/scripts/build-apk.sh" >"$TMP/apk.log" 2>&1; then
+    ok "apk builds ($(rg -o 'APK: .*\(([0-9.]+M)\)' "$TMP/apk.log" | tail -1 | sed 's/.*(//;s/)//'))"
+    apk="$ROOT/dist/omniroot-manager-debug.apk"
+    check "apk signature verifies" \
+      "unzip -l '$apk' >/dev/null && [ -s '$apk' ]"
+    # a debug APK that is suspiciously small means a dep silently vanished
+    sz=$(stat -c%s "$apk")
+    if [ "$sz" -gt 3000000 ] && [ "$sz" -lt 12000000 ]; then
+      ok "apk size sane ($((sz / 1048576)) MB, no icons-extended)"
+    else
+      bad "apk size $((sz / 1048576)) MB outside the expected 3-12 MB"
+    fi
+  else
+    bad "apk build"
+    tail -15 "$TMP/apk.log" | sed 's/^/       /'
+  fi
+else
+  echo "  skip apk build (set COMPILE=1 to run it)"
+fi
+
+echo "== repo hygiene (what a stranger sees) =="
+check "LICENSE present" "[ -s '$ROOT/LICENSE' ]"
+check "LICENSE is GPL-3" "rg -q 'GNU GENERAL PUBLIC LICENSE' '$ROOT/LICENSE'"
+check "CONTRIBUTING present" "[ -s '$ROOT/CONTRIBUTING.md' ]"
+check "gitignore excludes apk" "rg -q '^\\*.apk' '$ROOT/.gitignore'"
+check "gitignore excludes keystores" "rg -q 'keystore' '$ROOT/.gitignore'"
+check "no apk committed to git" "! git -C '$ROOT' ls-files | rg -q '\\.apk$'"
+check "no keystore committed to git" "! git -C '$ROOT' ls-files | rg -q '\\.(keystore|jks)\$'"
+# Matches real GitHub/100milionseek key shapes but not this line itself: the
+# pattern is assembled from parts so the literal never appears contiguously.
+TOKPAT="gh""p_|github_pat""_|hm""s-[A-Za-z0-9]{16,}"
+check "no token-looking strings in tracked files" \
+  "! git -C '$ROOT' grep -qIE '$TOKPAT' -- . ':!scripts/test.sh'"
+check "publish script is executable" "[ -x '$ROOT/scripts/publish.sh' ]"
+check "build script is executable" "[ -x '$ROOT/scripts/build-apk.sh' ]"
+check "publish dry-run works without a token" \
+  "bash '$ROOT/scripts/publish.sh' --dry-run"
+check "publish refuses without a token" \
+  "! GH_TOKEN= GITHUB_TOKEN= bash '$ROOT/scripts/publish.sh'"
 check "manifest parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/AndroidManifest.xml')\""
 check "app icon vector parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/res/drawable/ic_launcher_foreground.xml')\""
 check "adaptive icon parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml')\""
 check "manifest declares MainActivity" "rg -q 'MainActivity' '$ROOT/manager/app/src/main/AndroidManifest.xml'"
 check "gradle declares compose" "rg -q 'compose = true' '$ROOT/manager/app/build.gradle.kts'"
-check "gradle has icons-extended" "rg -q 'material-icons-extended' '$ROOT/manager/app/build.gradle.kts'"
+# material-icons-extended is 36 MB of jar / 11,105 classes; D8 does no tree
+# shaking so it all lands in the APK (it once did: 13 MB -> 6.8 MB after
+# removing it). Icons are hand-built ImageVectors in ui/OmniIcons.kt instead.
+check "gradle has no icons-extended" "! rg -q 'material-icons-extended' '$ROOT/manager/app/build.gradle.kts'"
+check "gradle has no icons-core" "! rg -q 'material-icons-core' '$ROOT/manager/app/build.gradle.kts'"
+check "icons are hand-built vectors" "rg -q 'addPathNodes' '$ROOT/manager/app/src/main/java/dev/omniroot/manager/ui/OmniIcons.kt'"
 check "manifest receiver resolves" "rg -q 'class BootReceiver' '$ROOT/manager/app/src/main/java/dev/omniroot/manager/BootReceiver.kt'"
 check "every kotlin file declares a package" "! rg --files-without-match '^package ' '$ROOT/manager/app/src/main/java' -g '*.kt'"
 

@@ -82,8 +82,6 @@ foundation|$GBASE/androidx/compose/foundation/foundation-android/1.7.5/foundatio
 foundation-layout|$GBASE/androidx/compose/foundation/foundation-layout-android/1.7.5/foundation-layout-android-1.7.5.aar
 material3|$GBASE/androidx/compose/material3/material3-android/1.3.1/material3-android-1.3.1.aar
 material-ripple|$GBASE/androidx/compose/material/material-ripple-android/1.7.5/material-ripple-android-1.7.5.aar
-icons-core|$GBASE/androidx/compose/material/material-icons-core-android/1.7.5/material-icons-core-android-1.7.5.aar
-icons-extended|$GBASE/androidx/compose/material/material-icons-extended-android/1.7.5/material-icons-extended-android-1.7.5.aar
 runtime|$GBASE/androidx/compose/runtime/runtime-android/1.7.5/runtime-android-1.7.5.aar
 ui-text|$GBASE/androidx/compose/ui/ui-text-android/1.7.5/ui-text-android-1.7.5.aar
 ui-unit|$GBASE/androidx/compose/ui/ui-unit-android/1.7.5/ui-unit-android-1.7.5.aar

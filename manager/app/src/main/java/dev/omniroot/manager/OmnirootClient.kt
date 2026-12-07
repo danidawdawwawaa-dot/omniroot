@@ -5,6 +5,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.IOException
 
 /**
  * Client for omnirootd — the seam between the app and the privilege backend
@@ -110,6 +111,14 @@ class OmnirootClient(
 
     class DaemonError(message: String) : Exception(message)
 
+    /**
+     * Thrown when the daemon binary cannot be started at all — not installed, or
+     * not executable by this uid. Distinct from [DaemonError] (the daemon ran and
+     * refused) because the UI should say "omniroot isn't installed on this device"
+     * rather than showing a shell diagnostic.
+     */
+    class DaemonMissing(message: String) : Exception(message)
+
     fun stateDirLabel(): String = stateDir
     fun binaryLabel(): String = binary
 
@@ -118,7 +127,20 @@ class OmnirootClient(
     private suspend fun exec(vararg args: String): String = withContext(Dispatchers.IO) {
         val cmd = mutableListOf(binary, "--root", stateDir)
         cmd += args
-        val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+        // ProcessBuilder.start() throws IOException when the binary is absent or
+        // not executable, and on Android that escapes as a crash rather than a
+        // message. Someone installing this APK before the daemon will hit exactly
+        // that, so turn it into something the UI can explain.
+        val proc = try {
+            ProcessBuilder(cmd).redirectErrorStream(true).start()
+        } catch (e: IOException) {
+            throw DaemonMissing(
+                "omnirootd is not installed at $binary — install omniroot first " +
+                    "(${e.message ?: e.javaClass.simpleName})",
+            )
+        } catch (e: SecurityException) {
+            throw DaemonMissing("not permitted to run $binary (${e.message ?: "denied"})")
+        }
         val out = proc.inputStream.bufferedReader().use(BufferedReader::readText)
         val code = proc.waitFor()
         if (code != 0) {

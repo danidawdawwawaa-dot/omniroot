@@ -1,0 +1,22 @@
+# build output
+dist/
+*.apk
+*.idsig
+*.keystore
+*.jks
+
+# python
+__pycache__/
+*.py[cod]
+
+# editors / OS
+.DS_Store
+.idea/
+*.iml
+.vscode/
+*.swp
+
+# local test scratch
+/tmp/
+*.img
+!docs/img/

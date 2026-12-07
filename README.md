@@ -3,16 +3,35 @@
 A root solution that merges the best of **Magisk**, **KernelSU** and **APatch**
 into one coherent project, instead of three forks that fight over `/data/adb`.
 
-**Status: design + working userspace tooling + full module ecosystem.** No
-flashable image. See [`docs/scope.md`](docs/scope.md) for exactly what is done.
+**Status: design + working userspace tooling + full module ecosystem + a real,
+signed manager APK.** No flashable boot image yet — that is the kernel work, and
+[`docs/scope.md`](docs/scope.md) says plainly how far off it is.
 
 ```
 $ ./scripts/test.sh
-passed 61, failed 0
+passed 75, failed 0
 
-$ COMPILE=1 ./scripts/test.sh        # also really compiles the manager app
-passed 62, failed 0
+$ COMPILE=1 ./scripts/test.sh        # + real compile, + real APK build
+passed 79, failed 0
 ```
+
+## Get the app
+
+```bash
+./scripts/build-apk.sh          # -> dist/omniroot-manager-debug.apk (6.8 MB)
+```
+
+No Android SDK, no Gradle and no device needed — the script downloads a JRE-sized
+toolchain once (~350 MB) and drives the real `aapt2` → `kotlinc` + Compose plugin
+→ `d8` → `zipalign` → `apksigner` pipeline itself. Then:
+
+```bash
+adb install dist/omniroot-manager-debug.apk
+```
+
+It is signed with a **self-signed debug key** — fine for sideloading and testing,
+not for a release. The app opens and says "daemon not reachable" when `omnirootd`
+is not installed; it does not crash.
 
 ## The idea in one paragraph
 
@@ -101,9 +120,10 @@ patch/     boot image inspector/patcher + backend selection (runs on a PC)
 userspace/ omnirootd reference daemon + store.py (repos, safety, boot guard)
 kernel/    ABI contract (omniroot.h) + per-backend build notes
 manager/   Kotlin/Compose app: drawer + bottom nav, 7 screens, adaptive icon
+dist/      build output (gitignored) - the signed debug APK lives here
 modules/   converter from Magisk/KernelSU/APatch modules
 scripts/   test suite + Kotlin structural checker + daemon/app contract checker
-           + real-compile script + synthetic boot images
+           + real-compile script + APK builder + synthetic boot images
 toolchain/ what a device build needs
 ```
 
@@ -111,18 +131,37 @@ toolchain/ what a device build needs
 
 1. **`kernel/` is not compiled.** KPM/SUSFS are kernel C needing a matching
    kernel tree, NDK and a brickable device. `docs/scope.md` estimates 6–12 months
-   for one experienced root developer and lists the six steps.
-2. **The app is not built into an APK.** There is no Android SDK or Gradle on the
-   machine it was written on, so there is no `aapt2`, no DEX, no packaging.
-   Everything that a build actually validates in *code* is covered though: the
-   app genuinely compiles with the real Kotlin compiler against the real Android
-   platform jar, the real Compose/AndroidX jars and the real Compose compiler
-   plugin — 117 classes from 11 files, verified by `scripts/check-compile.sh`.
-   That found two real bugs a structural checker passed. The remaining step to an
-   APK is `./gradlew :app:assembleDebug` on a machine with the SDK.
+   for one experienced root developer and lists the six steps. **This is the one
+   thing between this repo and a phone that actually gets root.**
+2. **There is no flashable image.** `omniroot-patch` can inspect and patch a boot
+   image header, but nothing in `kernel/` is loadable yet, so there is nothing
+   useful to flash.
+3. **The APK is debug-signed and unminified.** It builds and installs, but a
+   release build wants R8 shrinking and a real signing key. The build script is
+   deliberately plain `d8` rather than R8 so it has no dependency on a shrinking
+   config.
+
+## Publishing a release
+
+```bash
+export GH_TOKEN=ghp_...        # repo scope, or put it in
+                               # ~/.config/omniroot/github-token (chmod 600)
+./scripts/publish.sh --dry-run # print what it would do, no network
+./scripts/publish.sh           # creates the repo, pushes, releases the APK
+```
+
+It refuses to run if the tests fail, never writes the token into `.git/config`
+or a remote URL (GIT_ASKPASS instead), and re-running replaces the release for
+that version rather than failing.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Short version: the kernel backend is the
+work that matters, and checks are not to be loosened.
 
 ## Licence
 
 Kernel parts GPL-2.0-only; everything else GPL-3.0-or-later. Mirrors upstream
-provenance (KernelSU's split; APatch and Magisk are GPL-3.0).
+provenance (KernelSU's split; APatch and Magisk are GPL-3.0). The full GPL-3
+text is in [LICENSE](LICENSE).
 
