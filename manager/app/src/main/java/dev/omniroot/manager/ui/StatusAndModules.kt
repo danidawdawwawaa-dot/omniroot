@@ -46,6 +46,7 @@ fun StatusScreen(
     var stack by remember { mutableStateOf(OmnirootClient.Stack.empty) }
     var caps by remember { mutableStateOf<Caps?>(null) }
     var health by remember { mutableStateOf<OmnirootClient.Health?>(null) }
+    var daemons by remember { mutableStateOf<List<OmnirootClient.Daemon>>(emptyList()) }
     var plan by remember { mutableStateOf("") }
     var boot by remember { mutableStateOf<OmnirootClient.BootStatus?>(null) }
     var loading by remember { mutableStateOf(true) }
@@ -59,6 +60,7 @@ fun StatusScreen(
             health = client.health()
             stack = client.stack()
             caps = client.caps()
+            daemons = client.daemons()
             plan = client.mountPlan()
             boot = client.bootStatus()
         }.onFailure {
@@ -132,7 +134,7 @@ fun StatusScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            StackCard(stack, caps, health, loading) { layerId ->
+            StackCard(stack, caps, health, daemons, loading) { layerId ->
                 scope.launch {
                     runCatching { client.addLayer(layerId) }
                         .onSuccess { onMessage(UiMessage("Layer updated")); reload() }
@@ -174,6 +176,7 @@ private fun StackCard(
     stack: OmnirootClient.Stack,
     caps: Caps?,
     health: OmnirootClient.Health?,
+    daemons: List<OmnirootClient.Daemon>,
     loading: Boolean,
     onAddLayer: (String?) -> Unit,
 ) {
@@ -205,7 +208,7 @@ private fun StackCard(
             // when a layer is missing — absence is information here.
             for (l in OmnirootClient.Layer.order) {
                 val active = stack.layers.firstOrNull { it.layer == l }
-                LayerRow(l, active, stack, onAddLayer)
+                LayerRow(l, active, stack, daemons.firstOrNull { it.layer == l }, onAddLayer)
             }
 
             if (stack.unlocked.isNotEmpty()) {
@@ -246,6 +249,7 @@ private fun LayerRow(
     layer: OmnirootClient.Layer,
     active: OmnirootClient.ActiveLayer?,
     stack: OmnirootClient.Stack,
+    daemon: OmnirootClient.Daemon?,
     onAddLayer: (String?) -> Unit,
 ) {
     val color = active?.let { providerColor(it.provider.id) }
@@ -275,6 +279,31 @@ private fun LayerRow(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        // The upstream daemon is the thing that actually enforces this layer
+        // (ADR-009), so its state is shown separately from the layer's.
+        daemon?.let { d ->
+            val label = when {
+                d.running -> "${d.layer.label.split(' ').first()} daemon running"
+                d.installed -> "daemon installed, not running"
+                else -> "daemon not installed"
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                StatusDot(
+                    ok = d.running,
+                    tint = if (d.installed) color else MaterialTheme.colorScheme.outline,
+                )
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when {
+                        d.running -> MaterialTheme.colorScheme.onSurfaceVariant
+                        d.installed -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.outline
+                    },
+                )
+            }
+        }
         // A layer that is present but not enforcing must say so: on a stock
         // device the mount layer exists as a plan only.
         if (active != null && !active.enforced) {

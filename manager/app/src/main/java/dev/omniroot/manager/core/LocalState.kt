@@ -506,6 +506,44 @@ class LocalState(private val root: File) {
      */
     fun backendsJson(): String = compose().toString(2)
 
+    /**
+     * The three upstream daemons, as the app can see them.
+     *
+     * The app runs as an ordinary uid, so it cannot read /data/adb at all on a
+     * locked device and cannot tell "installed" from "not installed". It
+     * therefore reports what it can actually prove: nothing installed, nothing
+     * running. The daemon (`omnirootd daemons`) gives the real answer when it is
+     * present; this is the honest no-root fallback, not a fabrication.
+     */
+    fun daemonsJson(): String {
+        val layers = JSONObject()
+        val spec = listOf(
+            Triple("grants", "ksu", "ksud"),
+            Triple("kernel", "apatch", "apd"),
+            Triple("mount", "magisk", "magiskd"),
+        )
+        for ((id, provider, name) in spec) {
+            layers.put(
+                id,
+                JSONObject()
+                    .put("provider", provider)
+                    .put("daemon", name)
+                    .put("binary", "")
+                    .put("installed", false)
+                    .put("running", false)
+                    .put("state_present", File(root, id).isDirectory),
+            )
+        }
+        layers.put("modules_dir", modulesDir.absolutePath)
+        layers.put("shared_module_store", modulesDir.isDirectory)
+        layers.put(
+            "note",
+            "the app cannot read /data/adb without root; install omnirootd for the real state",
+        )
+        return layers.toString(2)
+    }
+
+
     fun repoRefresh(): JSONObject {
         val available = JSONArray()
         val updates = JSONArray()
@@ -584,6 +622,22 @@ class LocalState(private val root: File) {
                 else -> throw IllegalArgumentException("backend $action")
             }
             "caps" -> capsJson()
+            "daemons" -> daemonsJson()
+            "start" -> {
+                // The built-in engine cannot start a daemon that is not there.
+                // Reporting "started: false, why: not installed" is the truth.
+                val which = action
+                val layers = if (which == null || which == "all")
+                    listOf("grants", "kernel", "mount") else listOf(which)
+                val arr = JSONArray()
+                for (l in layers) {
+                    arr.put(
+                        JSONObject().put("layer", l).put("started", false)
+                            .put("why", "the built-in engine cannot start upstream daemons"),
+                    )
+                }
+                JSONObject().put("started", arr).toString(2)
+            }
             "mount-plan" -> mountPlan().toString(2)
             "module" -> when (action) {
                 "list" -> moduleList().toString(2)

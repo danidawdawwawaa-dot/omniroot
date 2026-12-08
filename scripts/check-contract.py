@@ -269,6 +269,65 @@ def main():
         if layers["mount"].get("provider") != "omniroot":
             problems.append("mount layer must be owned by omniroot (ADR-002)")
 
+    # ---- daemons()         the three vendored upstream daemons (ADR-009)
+    d = daemon(state, "daemons") or {}
+    for lid, prov in (("grants", "ksu"), ("kernel", "apatch"), ("mount", "magisk")):
+        if lid not in d:
+            problems.append("daemons: no %s entry" % lid)
+            continue
+        need(
+            d[lid], "provider", "daemon", "installed", "running", ctx="daemons.%s" % lid
+        )
+        checked += 1
+        if d[lid].get("provider") != prov:
+            problems.append(
+                "daemons.%s.provider %r, expected %r"
+                % (lid, d[lid].get("provider"), prov)
+            )
+        # installed and running are separate facts and must both be present;
+        # a daemon that is installed but down enforces nothing.
+        checked += 1
+        if not isinstance(d[lid].get("installed"), bool) or not isinstance(
+            d[lid].get("running"), bool
+        ):
+            problems.append("daemons.%s: installed/running must be booleans" % lid)
+        # Running with no binary is a fabrication: there is nothing that could be
+        # executing. This is the specific lie the supervisor exists to stop.
+        checked += 1
+        if d[lid].get("running") and not d[lid].get("installed"):
+            problems.append(
+                "daemons.%s claims running=true with no installed binary" % lid
+            )
+        # ... and the composed layer must never say enforced when its daemon is
+        # not actually up.
+        checked += 1
+        if lid in layers and layers[lid].get("enforced") and not d[lid].get("running"):
+            problems.append(
+                "layer %s enforced=true while its daemon is not running" % lid
+            )
+    checked += 1
+    if "shared_module_store" not in d:
+        problems.append("daemons: missing shared_module_store (the ecosystem merge)")
+
+    # ---- start --dry-run    must never claim it started something
+    p = subprocess.run(
+        [sys.executable, DAEMON, "--root", state, "start", "all", "--dry-run"],
+        capture_output=True,
+        text=True,
+    )
+    checked += 1
+    if p.returncode != 0:
+        problems.append("start --dry-run failed: %s" % p.stderr.strip())
+    else:
+        try:
+            rep = json.loads(p.stdout)
+        except ValueError:
+            problems.append("start --dry-run did not emit JSON")
+            rep = {}
+        for r in rep.get("started") or []:
+            if r.get("started"):
+                problems.append("start --dry-run claimed to start %s" % r.get("layer"))
+
     print("checked %d field assertions against the live daemon" % checked)
     for p in problems:
         print("  FAIL  %s" % p)

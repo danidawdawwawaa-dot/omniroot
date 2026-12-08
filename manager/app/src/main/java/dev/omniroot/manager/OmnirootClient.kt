@@ -81,6 +81,22 @@ class OmnirootClient(
     )
 
     /**
+     * One vendored upstream daemon, as the supervisor observes it (ADR-009).
+     *
+     * [installed] and [running] are deliberately separate: a daemon can be on
+     * disk and not up (no root to start it), which enforces nothing. Collapsing
+     * them would let the UI claim root it does not have.
+     */
+    data class Daemon(
+        val layer: Layer,
+        val provider: Provider,
+        val binary: String,
+        val installed: Boolean,
+        val running: Boolean,
+        val statePresent: Boolean,
+    )
+
+    /**
      * The composed stack.
      *
      * [mode] is the single string the daemon has always printed (`merged`,
@@ -318,6 +334,35 @@ class OmnirootClient(
 
     /** True when this client is serving from the in-app engine, not the daemon. */
     fun isBuiltin(): Boolean = local != null
+
+    /**
+     * The three vendored upstream daemons, as observed.
+     *
+     * Returns an empty list rather than throwing when the command is missing
+     * (older daemon), so the Status screen keeps rendering.
+     */
+    suspend fun daemons(): List<Daemon> {
+        val raw = runCatching { execJson("daemons") }.getOrNull() ?: return emptyList()
+        val o = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
+        val out = mutableListOf<Daemon>()
+        for (l in Layer.order) {
+            val e = o.optJSONObject(l.id) ?: continue
+            out += Daemon(
+                layer = l,
+                provider = Provider.of(e.optString("provider")) ?: l.defaultProvider,
+                binary = e.optString("binary", ""),
+                installed = e.optBoolean("installed", false),
+                running = e.optBoolean("running", false),
+                statePresent = e.optBoolean("state_present", false),
+            )
+        }
+        return out
+    }
+
+    /** Bring the merged stack up. `null` = all three, kernel layer first. */
+    suspend fun startStack(layer: String? = null) {
+        exec("start", layer ?: "all")
+    }
 
 
     suspend fun caps(): Caps {

@@ -207,7 +207,7 @@ done <<< "$DEPS"
 say "compiling kotlin + compose"
 "$KC/bin/kotlinc" -cp "$CP" -nowarn \
   -Xplugin="$KC/lib/compose-compiler-plugin.jar" \
-  "$APP"/java/dev/omniroot/manager/*.kt "$APP"/java/dev/omniroot/manager/ui/*.kt \
+  "$APP"/java/dev/omniroot/manager/*.kt "$APP"/java/dev/omniroot/manager/ui/*.kt "$APP"/java/dev/omniroot/manager/core/*.kt \
   -d classes 2>&1 | grep -Ev '^(WARNING|warning:)' || true
 [ -d classes/dev/omniroot/manager ] || die "kotlin produced no classes"
 jar cf classes.jar -C classes . || die "jar"

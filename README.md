@@ -37,8 +37,14 @@ is not installed; it does not crash.
 
 The three projects already share a module format, a directory layout and a
 script contract — the ecosystem is one. They differ only in **which layer of the
-problem each one solved**. So: one daemon, one state directory, one manager, and
-all three layers running **at once**.
+problem each one solved**. So: one manager app, all three of their daemons
+running **at once**, and their real code vendored under `vendor/` rather than
+reimplemented ([ADR-009](docs/decisions.md)).
+
+The integration point is a small supervisor (`userspace/omnirootd/supervisor.py`):
+it starts `apd`, then `ksud`, then `magiskd`, and composes what they report. It
+never claims a layer is enforced unless that layer's daemon is actually running —
+"installed" and "running" are kept as separate facts on purpose.
 
 Magisk, KernelSU and APatch are not three answers to one question. They are three
 different answers:
@@ -132,11 +138,12 @@ Full Magisk-compatible lifecycle, not a stub:
 ```
 docs/      design.md · decisions.md (ADRs) · scope.md · merging.md
 patch/     boot image inspector/patcher + layer detection (runs on a PC)
-userspace/ omnirootd reference daemon + store.py (repos, safety, boot guard)
+userspace/ omnirootd reference daemon + store.py + supervisor.py (the merge)
 kernel/    ABI contract (omniroot.h) + per-layer build notes
 manager/   Kotlin/Compose app: drawer + bottom nav, 7 screens, adaptive icon
 dist/      build output (gitignored) - the signed debug APK lives here
 modules/   converter from Magisk/KernelSU/APatch modules
+vendor/    Magisk + KernelSU + APatch source, byte-exact at pinned commits
 scripts/   test suite + Kotlin structural checker + daemon/app contract checker
            + real-compile script + APK builder + synthetic boot images
 toolchain/ what a device build needs
