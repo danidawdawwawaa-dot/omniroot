@@ -23,9 +23,12 @@ cd "$ROOT" || exit 1
 
 REPO_NAME="${REPO_NAME:-omniroot}"
 VISIBILITY="${VISIBILITY:-public}"
-VERSION="${VERSION:-0.1.0}"
-# Overridable so the test suite can prove the "no token" path without touching
-# (or reading) the real credential file.
+# VERSION is derived from the built APK, not written twice. A release once went
+# out as v0.1.0 while the APK inside said 0.1: the tag and the artefact disagreed
+# and nothing caught it. Read it back from the artefact the user downloads.
+GRADLE_FILE="$ROOT/manager/app/build.gradle.kts"
+_VERSION_NAME=$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' "$GRADLE_FILE" | head -1)
+VERSION="${VERSION:-${_VERSION_NAME:-0.1}}"
 TOKEN_FILE="${OMNIROOT_TOKEN_FILE:-$HOME/.config/omniroot/github-token}"
 DRY=0
 [ "${1:-}" = "--dry-run" ] && DRY=1

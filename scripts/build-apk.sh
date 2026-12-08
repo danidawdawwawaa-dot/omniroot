@@ -182,13 +182,21 @@ for n in $RES_LIBS; do
 done
 
 say "linking resources + manifest"
+# Version comes from build.gradle.kts, not a hardcoded literal: it previously
+# said 0.1 here while gradle said otherwise, so the released APK disagreed with
+# the source. Read it once and fail if it is missing.
+GRADLE_FILE="$ROOT/manager/app/build.gradle.kts"
+VCODE=$(sed -n 's/.*versionCode *= *\([0-9]*\).*/\1/p' "$GRADLE_FILE" | head -1)
+VNAME=$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' "$GRADLE_FILE" | head -1)
+[ -n "$VCODE" ] && [ -n "$VNAME" ] || die "cannot read versionCode/versionName from $GRADLE_FILE"
+say "version $VNAME ($VCODE) from gradle"
 "$BT/aapt2" link \
   -I "$PLATFORM" \
   --manifest "$APP/AndroidManifest.xml" \
   --java gen -o base.apk \
   res/app.zip res/lib-*.zip \
   --min-sdk-version 30 --target-sdk-version 35 \
-  --version-code 1 --version-name "0.1" \
+  --version-code "$VCODE" --version-name "$VNAME" \
   --auto-add-overlay || die "aapt2 link"
 
 # classpath projects are also needed at compile time. Build the exact jar list

@@ -288,6 +288,34 @@ if [ "${COMPILE:-0}" = "1" ]; then
     else
       bad "apk size $((sz / 1048576)) MB outside the expected 3-12 MB"
     fi
+    # The shipped APK must agree with build.gradle.kts. It once said 0.1 while
+    # gradle said otherwise, so a release was published with the wrong version.
+    AAPT2=$(ls "$HOME"/.cache/omniroot-toolchain/build-tools/*/aapt2 2>/dev/null | head -1)
+    if [ -n "$AAPT2" ]; then
+      GV=$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' \
+        "$ROOT/manager/app/build.gradle.kts" | head -1)
+      AV=$("$AAPT2" dump badging "$apk" 2>/dev/null \
+        | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)
+      eq "apk version matches gradle" "$AV" "$GV"
+    fi
+    # LocalState is the whole reason the app works without root; if it is not in
+    # the dex, the fallback silently does not exist in the shipped build. Scan
+    # *every* dex: the app ships classes.dex + classes2.dex, and checking only the
+    # first one gave a false pass.
+    found=0
+    for dx in $(unzip -l "$apk" 2>/dev/null | rg -o 'classes[0-9]*\.dex'); do
+      # Drain the stream rather than `rg -q`: under `set -o pipefail` an early
+      # exit SIGPIPEs `strings`/`unzip` and reports failure (141) even on a
+      # match, which made this check fail on an APK that was actually fine.
+      if unzip -p "$apk" "$dx" 2>/dev/null | strings | rg -c "LocalState" >/dev/null 2>&1; then
+        found=1; break
+      fi
+    done
+    if [ "$found" = 1 ]; then
+      ok "built-in engine is in the apk"
+    else
+      bad "LocalState missing from every dex in the apk"
+    fi
   else
     bad "apk build"
     tail -15 "$TMP/apk.log" | sed 's/^/       /'
@@ -313,6 +341,16 @@ check "no token-looking strings in tracked files" \
   "! git -C '$ROOT' grep -qIE '$TOKPAT' -- . ':!scripts/test.sh'"
 check "publish script is executable" "[ -x '$ROOT/scripts/publish.sh' ]"
 check "build script is executable" "[ -x '$ROOT/scripts/build-apk.sh' ]"
+# The release tag must match the APK it ships. They once disagreed: tag v0.1.0,
+# APK inside saying 0.1. Anything a user can compare must agree.
+check "publish tag matches gradle version" \
+  "g=\$(sed -n 's/.*versionName *= *\"\([^\"]*\)\".*/\1/p' '$ROOT/manager/app/build.gradle.kts' | head -1); \
+   p=\$(VERSION= bash '$ROOT/scripts/publish.sh' --dry-run 2>/dev/null | sed -n 's/.*release v\(.*\)$/\1/p' | head -1); \
+   [ -n \"\$g\" ] && [ \"\$g\" = \"\$p\" ]"
+# The APK builder must not hardcode a version; it once did, so the shipped APK
+# disagreed with build.gradle.kts.
+check "apk builder reads version from gradle" \
+  "rg -q 'versionName *= *\\\"\\[\\^\\\"\\]\\*\\\"' '$ROOT/scripts/build-apk.sh' || ! rg -q -- '--version-name \"[0-9]' '$ROOT/scripts/build-apk.sh'"
 check "publish dry-run works without a token" \
   "OMNIROOT_TOKEN_FILE='$TMP/nonexistent' GITHUB_TOKEN= GH_TOKEN= bash '$ROOT/scripts/publish.sh' --dry-run"
 # The refusal path must be isolated from the real credential file. If it is not,
