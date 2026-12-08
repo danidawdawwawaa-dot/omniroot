@@ -219,7 +219,9 @@ def main():
     for r in daemon(state, "repo", "list") or []:
         need(r, "name", "url", "enabled", ctx="repo")
 
-    # ---- backend()         bare string, parsed by Backend.of()
+    # ---- backend get    bare string, now a *composition mode*
+    # It used to be one of the three upstream names. ADR-007 made those layers
+    # instead of choices, so the single string the daemon prints is the mode.
     p = subprocess.run(
         [sys.executable, DAEMON, "--root", state, "backend", "get"],
         capture_output=True,
@@ -227,10 +229,45 @@ def main():
     )
     if p.returncode != 0:
         problems.append("backend get failed: %s" % p.stderr.strip())
-    elif p.stdout.strip() not in ("app_profile", "kernelpatch", "userspace"):
+    elif p.stdout.strip() not in ("merged", "partial", "single", "none"):
         problems.append(
-            "backend get returned %r, which Backend.of() cannot map" % p.stdout.strip()
+            "backend get returned %r, which is not a composition mode"
+            % p.stdout.strip()
         )
+
+    # ---- stack()            `backends`, parsed by Stack/ActiveLayer
+    b = daemon(state, "backends") or {}
+    need(
+        b,
+        "mode",
+        "layers",
+        "active",
+        "missing",
+        "merged",
+        "unlocked",
+        "summary",
+        ctx="backends",
+    )
+    layers = b.get("layers") or {}
+    for lid in ("grants", "kernel", "mount"):
+        if lid in layers:
+            need(layers[lid], "provider", "enforced", ctx="backends.layers.%s" % lid)
+            if layers[lid].get("provider") not in (
+                "ksu",
+                "apatch",
+                "magisk",
+                "omniroot",
+            ):
+                problems.append(
+                    "backends.layers.%s.provider %r is not a known provider"
+                    % (lid, layers[lid].get("provider"))
+                )
+    # The mount layer is always present and always not-enforced on a stock box;
+    # if this ever reports enforced without root, the UI would lie.
+    if "mount" in layers:
+        checked += 1
+        if layers["mount"].get("provider") != "omniroot":
+            problems.append("mount layer must be owned by omniroot (ADR-002)")
 
     print("checked %d field assertions against the live daemon" % checked)
     for p in problems:

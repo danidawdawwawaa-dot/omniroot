@@ -36,6 +36,8 @@ import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import store  # noqa: E402  (module ecosystem: repos, updates, safety)
+import backends  # noqa: E402  (merged enforcement: layers, not a choice)
+import supervisor  # noqa: E402  (the three vendored daemons, started together)
 
 DEFAULT_ROOT = os.environ.get("OMNIROOT_STATE", "/data/adb/omniroot")
 
@@ -177,22 +179,86 @@ class State:
 
     # ---- backend
     def backend_get(self):
+        """The composition mode, not a single chosen upstream.
+
+        Kept as a single string because `backend get` is in the manager's JSON
+        contract: `merged` when every layer is present, `partial` for some,
+        `single` for one, `none` for nothing. Layer detail is in `backends()`.
+        """
+        return self.backends_desc()["mode"]
+
+    def backends_desc(self):
+        """Probe which layers this device actually has, and compose them.
+
+        Two sources of truth, in priority order:
+
+        1. **Observed daemon state** (`supervisor.status()`) -- is ksud/apd/magiskd
+           actually installed and running? This is what ADR-009 makes possible:
+           the vendored daemons are real, so we can just look.
+        2. **Recorded overrides** (`layers.json`) from `backend set`, for the case
+           where the user has installed a layer we cannot see from the state dir.
+
+        A layer is only claimed if one of those says its provider is present.
+        `enforced` stays False unless the daemon is actually *running* -- an
+        installed binary that is not up enforces nothing.
+        """
+        obs = supervisor.status(root=self.root)
+        probe = {
+            # a layer counts as available if its daemon is installed OR the
+            # user explicitly recorded it
+            "app_profile": obs["grants"]["installed"] or obs["grants"]["running"],
+            "kernelpatch": obs["kernel"]["installed"] or obs["kernel"]["running"],
+            "userspace": True,
+        }
         try:
-            with open(self.p("backend")) as f:
-                b = f.read().strip()
-        except OSError:
-            return "userspace"
-        return b if b in BACKENDS else "userspace"
+            with open(self.p("layers.json")) as f:
+                recorded = json.load(f)
+            probe.update({k: v for k, v in recorded.items() if k in probe})
+        except (OSError, ValueError):
+            pass
+
+        desc = backends.compose(probe)
+        # Downgrade `enforced` to what the supervisor can actually prove.
+        for layer, daemon_key in (("grants", "grants"), ("kernel", "kernel")):
+            if layer in desc["layers"] and not obs[daemon_key]["running"]:
+                desc["layers"][layer]["enforced"] = False
+        desc["observed"] = {k: obs[k] for k in ("grants", "kernel", "mount")}
+        desc["shared_module_store"] = obs["shared_module_store"]
+        return desc
 
     def backend_set(self, name):
+        """Record that a layer's provider is present.
+
+        `app_profile` / `kernelpatch` / `userspace` are still accepted -- they
+        now mean "this device has this layer", not "use this instead of the
+        others". `merged` clears the overrides and re-probes.
+        """
+        if name == "merged":
+            try:
+                os.unlink(self.p("layers.json"))
+            except OSError:
+                pass
+            desc = self.backends_desc()
+            self.event("backends", mode=desc["mode"], active=",".join(desc["active"]))
+            return desc["mode"]
         if name not in BACKENDS:
-            raise SystemExit("backend must be one of: %s" % ", ".join(BACKENDS))
-        previous = self.backend_get()
+            raise SystemExit("expected one of: %s, merged" % ", ".join(BACKENDS))
+        try:
+            with open(self.p("layers.json")) as f:
+                cur = json.load(f)
+            if not isinstance(cur, dict):
+                cur = {}
+        except (OSError, ValueError):
+            cur = {}
+        cur[name] = True
         os.makedirs(self.root, exist_ok=True)
-        with open(self.p("backend"), "w") as f:
-            f.write(name + "\n")
-        self.event("backend", **{"from": previous, "to": name})
-        return name
+        with open(self.p("layers.json"), "w") as f:
+            json.dump(cur, f, indent=2)
+        desc = self.backends_desc()
+        self.event(
+            "backends", mode=desc["mode"], active=",".join(desc["active"]), added=name
+        )
+        return desc["mode"]
 
     # ---- modules
     def _read_prop(self, path):
@@ -614,7 +680,12 @@ def selftest():
 
     st = State(tmp).init()
     chk("init creates state tree", os.path.isdir(st.p("modules")))
-    chk("default backend is userspace", st.backend_get() == "userspace")
+    # On a stock box the mount layer exists but nothing else does, so the mode
+    # is "single" (ADR-008). "userspace" is now a layer name, not a mode.
+    chk(
+        "default mode is single (mount only)",
+        st.backend_get() == "single" and st.backends_desc()["active"] == ["mount"],
+    )
 
     st.grant(
         "com.example.app", 10123, {"selinux": "u:r:su:s0", "caps": ["CAP_NET_ADMIN"]}
@@ -682,10 +753,20 @@ def selftest():
     except SystemExit:
         chk("zip traversal refused", True)
 
+    # `backend set` now records that a layer's provider is present (ADR-008), so
+    # it returns the composed *mode*, not the name you passed. Adding the grants
+    # layer to a stock box gives grants+mount = "partial".
     chk(
-        "backend switch",
-        st.backend_set("app_profile") == "app_profile"
-        and st.backend_get() == "app_profile",
+        "backend switch records a layer",
+        st.backend_set("app_profile") == "partial"
+        and st.backend_get() == "partial"
+        and "grants" in st.backends_desc()["active"],
+    )
+    # `merged` clears every override and re-probes from the filesystem.
+    chk(
+        "backend merged resets overrides",
+        st.backend_set("merged") == "single"
+        and st.backends_desc()["active"] == ["mount"],
     )
     chk("bad backend refused", _raises(lambda: st.backend_set("nonsense")))
 
@@ -798,6 +879,14 @@ def main(argv=None):
     b = sub.add_parser("backend")
     b.add_argument("action", choices=["get", "set"])
     b.add_argument("name", nargs="?")
+    sub.add_parser("backends")
+
+    # The three vendored upstream daemons (ADR-009). `daemons` reports what is
+    # installed/running; `start` brings the stack up.
+    sub.add_parser("daemons")
+    srt = sub.add_parser("start")
+    srt.add_argument("action", nargs="?", choices=["all", "grants", "kernel", "mount"])
+    srt.add_argument("--dry-run", dest="dry_run", action="store_true")
 
     m = sub.add_parser("module")
     m.add_argument("action", choices=["install", "list", "enable", "disable", "remove"])
@@ -857,6 +946,29 @@ def _run(ap, a):
             print(st.backend_get())
         else:
             print(st.backend_set(a.name))
+    elif a.cmd == "backends":
+        desc = st.backends_desc()
+        desc["summary"] = backends.summary(desc)
+        print(json.dumps(desc, indent=2))
+    elif a.cmd == "daemons":
+        # The three vendored upstream daemons, as they really are on this box.
+        obs = supervisor.status(root=st.root)
+        obs["note"] = (
+            "installed and running are different facts: an installed daemon that "
+            "is not up enforces nothing"
+        )
+        print(json.dumps(obs, indent=2))
+    elif a.cmd == "start":
+        which = a.action
+        if which in (None, "all"):
+            results = supervisor.start_all(root=st.root, dry_run=a.dry_run)
+        elif which in supervisor.DAEMONS:
+            results = [supervisor.start(which, root=st.root, dry_run=a.dry_run)]
+        else:
+            raise SystemExit(
+                "start expects one of: all, %s" % ", ".join(supervisor.DAEMONS)
+            )
+        print(json.dumps({"started": results}, indent=2))
     elif a.cmd == "mount-plan":
         print(json.dumps(st.mount_plan(), indent=2))
     elif a.cmd == "module":
@@ -923,14 +1035,26 @@ def _run(ap, a):
                 )
             )
     elif a.cmd == "caps":
-        b = st.backend_get()
+        # Capabilities follow the *layers that are actually enforced*, not the
+        # mode string. The old code branched on the single backend name, which
+        # after the merge made `single` claim `grant: true` while only an
+        # unenforced mount layer existed -- a capability the device did not have.
+        desc = st.backends_desc()
+        L = desc["layers"]
+
+        def live(name):
+            return bool(L.get(name, {}).get("enforced"))
+
         caps = {
-            "grant": b != "userspace",
-            "profile": b == "app_profile",
-            "hide": b == "app_profile",
-            "kpm": b == "kernelpatch",
-            "ephemeral_key": b != "userspace",
-            "zygote_hook": True,
+            # grants layer = per-app uid/gid/SELinux policy at the syscall edge
+            "grant": live("grants"),
+            "profile": live("grants"),
+            "hide": live("grants"),
+            # kernel layer = loadable kernel modules on a patched/LKM kernel
+            "kpm": live("kernel"),
+            "ephemeral_key": live("kernel"),
+            # zygote hook is ours and needs the mount layer to place the shim
+            "zygote_hook": live("mount"),
         }
         print(json.dumps(caps, indent=2))
     elif a.cmd == "health":

@@ -1,6 +1,7 @@
 package dev.omniroot.manager
 
 import android.os.Bundle
+import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import dev.omniroot.manager.core.LocalState
 import dev.omniroot.manager.ui.ApacheCreditsScreen
 import dev.omniroot.manager.ui.ActivityScreen
 import dev.omniroot.manager.ui.AppsScreen
@@ -49,7 +51,11 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val client = OmnirootClient()
+        // The in-app engine keeps every screen working when the daemon is absent
+        // (stock device, or the app installed before omniroot). It lives in
+        // app-private storage because /data/adb is not writable without root.
+        val local = LocalState(File(filesDir, "omniroot-state"))
+        val client = OmnirootClient(local = local)
         setContent {
             OmnirootTheme { OmnirootApp(client) }
         }

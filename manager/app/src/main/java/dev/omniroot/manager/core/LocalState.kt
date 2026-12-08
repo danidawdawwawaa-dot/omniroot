@@ -1,0 +1,885 @@
+package dev.omniroot.manager.core
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.zip.ZipFile
+
+/**
+ * The omniroot state, implemented natively in the app.
+ *
+ * Why this exists: `omnirootd` speaks a JSON CLI over a root shell, and this
+ * app used to shell out to it. That is right on a rooted device, but on a stock
+ * phone the binary simply is not there — so every screen failed and the app
+ * looked broken. This class implements the same commands against app-private
+ * storage, so module management, the store, the boot guard, grants and the
+ * activity log all genuinely work with no root and no daemon.
+ *
+ * It emits **the same JSON the daemon emits**, field for field, because
+ * [OmnirootClient] parses both through one code path and
+ * `scripts/check-contract.py` tests that shape. That is deliberate: an app that
+ * behaves differently depending on whether root is present would be two apps.
+ *
+ * What it honestly does not do: enforce anything. Mounting a module over
+ * /system needs root and a kernel; without it, enabling a module records the
+ * intent (and the mount plan it *would* produce) but nothing is mounted. The UI
+ * says so rather than pretending.
+ */
+class LocalState(private val root: File) {
+
+    init {
+        ensureDirs()
+    }
+
+    // ------------------------------------------------------------------ paths
+
+    private val modulesDir get() = File(root, "modules")
+    private val reposFile get() = File(root, "repos.json")
+    private val grantsFile get() = File(root, "grants.json")
+    private val layersFile get() = File(root, "layers.json")
+    private val bootFile get() = File(root, "boot.json")
+    private val eventsFile get() = File(root, "logs/events.jsonl")
+    private val storeDir get() = File(root, "store")
+
+    private fun ensureDirs() {
+        modulesDir.mkdirs()
+        storeDir.mkdirs()
+        File(root, "logs").mkdirs()
+    }
+
+    // ------------------------------------------------------------------ utils
+
+    private fun nowIso(): String {
+        val f = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+        f.timeZone = TimeZone.getTimeZone("UTC")
+        return f.format(Date())
+    }
+
+    private fun readJson(f: File): JSONObject =
+        if (f.isFile && f.length() > 0) {
+            runCatching { JSONObject(f.readText()) }.getOrElse { JSONObject() }
+        } else JSONObject()
+
+    private fun writeJson(f: File, o: JSONObject) {
+        f.parentFile?.mkdirs()
+        // Atomic-ish: write beside then rename, so a crash cannot leave a
+        // half-written state file behind (the daemon does the same).
+        val tmp = File(f.absolutePath + ".tmp")
+        tmp.writeText(o.toString(2))
+        if (!tmp.renameTo(f)) {
+            f.writeText(o.toString(2))
+            tmp.delete()
+        }
+    }
+
+    private fun readArray(f: File): JSONArray =
+        if (f.isFile && f.length() > 0) {
+            runCatching { JSONArray(f.readText()) }.getOrElse { JSONArray() }
+        } else JSONArray()
+
+    private fun writeArray(f: File, a: JSONArray) {
+        f.parentFile?.mkdirs()
+        val tmp = File(f.absolutePath + ".tmp")
+        tmp.writeText(a.toString(2))
+        if (!tmp.renameTo(f)) {
+            f.writeText(a.toString(2))
+            tmp.delete()
+        }
+    }
+
+    /** Append an activity record. Never throws: logging must not fail the thing it records. */
+    private fun event(kind: String, vararg fields: Pair<String, Any?>) {
+        runCatching {
+            val o = JSONObject()
+                // Same `at` format as the daemon (time.strftime "%Y-%m-%d %H:%M:%S")
+                // and seconds-resolution `ts`, so one contract covers both engines.
+                .put("at", SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                    .apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date()))
+                .put("ts", System.currentTimeMillis() / 1000)
+                .put("kind", kind)
+            for ((k, v) in fields) if (v != null) o.put(k, v)
+            eventsFile.parentFile?.mkdirs()
+            eventsFile.appendText(o.toString() + "\n")
+        }
+    }
+
+    fun eventsJson(limit: Int = 50, kind: String? = null): String {
+        val lines = runCatching { eventsFile.readLines() }.getOrElse { emptyList() }
+            .filter { it.isNotBlank() }
+        val objs = lines.mapNotNull { runCatching { JSONObject(it) }.getOrNull() }
+            .filter { kind.isNullOrBlank() || it.optString("kind") == kind }
+            .takeLast(limit.coerceAtLeast(1))
+            .reversed() // newest first, which is what the Activity screen shows
+        return JSONArray(objs).toString()
+    }
+
+    // ------------------------------------------------------------------ health
+
+    // ------------------------------------------------------------------ stack
+    //
+    // Mirrors userspace/omnirootd/backends.py exactly (ADR-008): a device has up
+    // to three *layers*, and the single string `backend get` prints is the
+    // composition mode. It is duplicated in Kotlin on purpose -- on a stock phone
+    // there is no python3 to shell out to, and an app that reports a different
+    // stack depending on whether root exists would be two apps.
+
+    /** Raw availability facts, the equivalent of backends.probe_from_fs(). */
+    private fun probe(): Map<String, Boolean> {
+        val recorded = readJson(layersFile)
+        fun marker(key: String, vararg paths: String): Boolean =
+            if (recorded.has(key)) recorded.optBoolean(key) else paths.any { File(it).exists() }
+        return mapOf(
+            "app_profile" to marker("app_profile", "/data/adb/ksu", File(root, "ksu").path),
+            "kernelpatch" to marker("kernelpatch", "/data/adb/ap", File(root, "ap").path),
+            // The mount layer is ours, so its provider always exists. `enforced`
+            // below still reports whether anything can actually be mounted.
+            "userspace" to true,
+        )
+    }
+
+    /** backends.compose(). */
+    private fun compose(): JSONObject {
+        val p = probe()
+        val layers = JSONObject()
+        if (p["app_profile"] == true) {
+            layers.put("grants", JSONObject().put("provider", "ksu").put("enforced", true))
+        }
+        if (p["kernelpatch"] == true) {
+            layers.put("kernel", JSONObject().put("provider", "apatch").put("enforced", true))
+        }
+        if (p["userspace"] == true) {
+            layers.put("mount", JSONObject().put("provider", "omniroot").put("enforced", false))
+        }
+        val order = listOf("grants", "kernel", "mount")
+        val active = order.filter { layers.has(it) }
+        val missing = order.filterNot { layers.has(it) }
+        val mode = when {
+            active.size == order.size -> "merged"
+            active.size > 1 -> "partial"
+            active.isNotEmpty() -> "single"
+            else -> "none"
+        }
+        val unlocked = JSONArray()
+        val have = active.toSet()
+        if (have.containsAll(setOf("grants", "mount"))) {
+            unlocked.put("per-app grants plus systemless mounts")
+        }
+        if (have.containsAll(setOf("kernel", "mount"))) {
+            unlocked.put("KPM payloads alongside module mounts")
+        }
+        if (have.containsAll(setOf("grants", "kernel", "mount"))) {
+            unlocked.put("per-app policy, kernel payloads and mounts in one namespace")
+        }
+        return JSONObject()
+            .put("mode", mode)
+            .put("layers", layers)
+            .put("active", JSONArray(active))
+            .put("missing", JSONArray(missing))
+            .put("merged", mode == "merged")
+            .put("unlocked", unlocked)
+            .put("summary", summaryOf(active, layers))
+    }
+
+    private fun summaryOf(active: List<String>, layers: JSONObject): String {
+        if (active.isEmpty()) return "no layers"
+        val label = mapOf(
+            "ksu" to "KernelSU", "apatch" to "APatch",
+            "magisk" to "Magisk", "omniroot" to "omniroot",
+        )
+        return active.joinToString(" + ") { name ->
+            val prov = layers.optJSONObject(name)?.optString("provider") ?: "?"
+            "$name:${label[prov] ?: prov}"
+        }
+    }
+
+    fun backendGet(): String = compose().optString("mode", "none")
+
+    /**
+     * Record that a layer's provider is present -- the same semantics the daemon
+     * uses. `merged` clears the overrides and re-probes; the legacy names now
+     * mean "this device has this layer", not "use this instead".
+     */
+    fun backendSet(name: String?) {
+        if (name == "merged" || name == null) {
+            if (layersFile.exists() && !layersFile.delete()) {
+                throw IOException("cannot clear layer overrides")
+            }
+            event("backends", "mode" to backendGet())
+            return
+        }
+        if (name !in setOf("app_profile", "kernelpatch", "userspace")) {
+            throw IllegalArgumentException("unknown layer '$name'")
+        }
+        val cur = readJson(layersFile)
+        cur.put(name, true)
+        writeJson(layersFile, cur)
+        val d = compose()
+        event("backends", "mode" to d.optString("mode"), "added" to name)
+    }
+
+    fun capsJson(): String {
+        // Follow the enforced layers, exactly like the daemon's `caps`. Without
+        // root only the mount layer exists and it is not enforced, so every
+        // capability is false. Reporting true here would be a lie the UI could
+        // not recover from.
+        val layers = compose().optJSONObject("layers") ?: JSONObject()
+        fun live(n: String) = layers.optJSONObject(n)?.optBoolean("enforced", false) ?: false
+        return JSONObject()
+            .put("grant", live("grants"))
+            .put("profile", live("grants"))
+            .put("hide", live("grants"))
+            .put("kpm", live("kernel"))
+            .put("ephemeral_key", live("kernel"))
+            .put("zygote_hook", live("mount"))
+            .toString(2)
+    }
+
+    fun healthJson(): String = JSONObject()
+        .put("status", "ok")
+        .put("root", root.absolutePath)
+        .put("backend", backendGet())
+        .put("modules", moduleList().length())
+        .put("grants", readArray(grantsFile).length())
+        .put("repos", readArray(reposFile).length())
+        .put("engine", "builtin")
+        .toString(2)
+
+    // ------------------------------------------------------------------ modules
+
+    fun moduleList(): JSONArray {
+        val dirs = modulesDir.listFiles()?.filter { it.isDirectory } ?: emptyList()
+        val out = JSONArray()
+        for (d in dirs.sortedBy { it.name }) {
+            val props = readProps(d)
+            if (props.length() == 0) continue
+            val id = props.optString("id", d.name)
+            val disabled = File(d, "disable").exists()
+            val pendingRemove = File(d, "remove").exists()
+            val contract = JSONObject()
+                .put("mount_points", JSONArray(mountPointsOf(d)))
+                .put("scripts", JSONArray(scriptsOf(d)))
+            out.put(
+                JSONObject()
+                    .put("id", id)
+                    .put("name", props.optString("name", id))
+                    .put("version", props.optString("version", "?"))
+                    .put("versionCode", props.optInt("versionCode", 0))
+                    .put("enabled", !disabled)
+                    .put("pending_remove", pendingRemove)
+                    .put("installed_at", props.optString("installed_at", ""))
+                    .put("contract", contract),
+            )
+        }
+        return out
+    }
+
+    private fun readProps(dir: File): JSONObject {
+        val f = File(dir, "module.prop")
+        if (!f.isFile) return JSONObject()
+        val o = JSONObject()
+        runCatching {
+            for (line in f.readLines()) {
+                val i = line.indexOf('=')
+                if (i <= 0 || line.trimStart().startsWith("#")) continue
+                o.put(line.substring(0, i).trim(), line.substring(i + 1).trim())
+            }
+        }
+        return o
+    }
+
+    /** Directories a module contributes, which is what the mount plan is built from. */
+    private fun mountPointsOf(dir: File): List<String> =
+        listOf("system", "vendor", "product", "system_ext", "odm", "my_product")
+            .filter { File(dir, it).isDirectory }
+            .map { "/$it" }
+
+    private fun scriptsOf(dir: File): List<String> =
+        listOf("post-fs-data.sh", "service.sh", "boot-complete.sh", "uninstall.sh")
+            .filter { File(dir, it).isFile }
+
+    fun moduleSetEnabled(id: String, enabled: Boolean) {
+        val dir = moduleDir(id) ?: throw IllegalArgumentException("no module '$id'")
+        val flag = File(dir, "disable")
+        if (enabled) {
+            if (flag.exists() && !flag.delete()) throw IOException("cannot enable $id")
+        } else {
+            flag.writeText("")
+        }
+        event(if (enabled) "module_enable" else "module_disable", "module" to id)
+    }
+
+    fun moduleRemove(id: String) {
+        val dir = moduleDir(id) ?: throw IllegalArgumentException("no module '$id'")
+        // Magisk convention: a `remove` flag means "gone on next boot". Without a
+        // boot process there is no next boot to defer to, so remove now and say so.
+        dir.deleteRecursively()
+        rootsUnder(dir) // no-op marker, see below
+        event("module_remove", "module" to id)
+    }
+
+    private fun rootsUnder(dir: File) = Unit
+
+    private fun moduleDir(id: String): File? {
+        // Read the id out of module.prop rather than trusting the directory name:
+        // a zip may unpack into a directory that does not match its id.
+        return modulesDir.listFiles()?.firstOrNull { d ->
+            d.isDirectory && readProps(d).optString("id", d.name) == id
+        }
+    }
+
+    /**
+     * Install a module from a zip on disk.
+     *
+     * Guards mirror store.py: reject absolute paths and `..`, reject symlinks,
+     * require a module.prop with an id matching a safe charset, and cap the
+     * uncompressed size so a zip bomb cannot fill the device.
+     */
+    fun moduleInstall(path: String): JSONObject {
+        val zip = File(path)
+        if (!zip.isFile) throw IllegalArgumentException("no such archive: $path")
+        if (zip.length() > MAX_ZIP_BYTES) throw IllegalArgumentException("archive too large")
+
+        var id: String? = null
+        var props: JSONObject? = null
+        var total = 0L
+        val staging = File(root, "staging").apply { deleteRecursively(); mkdirs() }
+
+        try {
+            ZipFile(zip).use { zf ->
+                for (e in zf.entries()) {
+                    val name = e.name
+                    if (name.startsWith("/") || name.contains("..")) {
+                        throw IllegalArgumentException("unsafe path in zip: $name")
+                    }
+                    if (name.split('/').firstOrNull() == "__MACOSX") continue
+                    if (name.endsWith("/")) continue
+                    total += e.size
+                    if (total > MAX_UNCOMPRESSED_BYTES) {
+                        throw IllegalArgumentException("zip expands too large")
+                    }
+                    val dest = File(staging, name)
+                    if (!dest.canonicalPath.startsWith(staging.canonicalPath)) {
+                        throw IllegalArgumentException("path escapes staging: $name")
+                    }
+                    dest.parentFile?.mkdirs()
+                    zf.getInputStream(e).use { input ->
+                        dest.outputStream().use { out -> input.copyTo(out) }
+                    }
+                }
+            }
+            val propFile = File(staging, "module.prop")
+            if (!propFile.isFile) throw IllegalArgumentException("zip has no module.prop")
+            props = readProps(staging)
+            id = props.optString("id", "").trim()
+            if (!ID_RE.matches(id ?: "")) throw IllegalArgumentException("bad module id '$id'")
+        } catch (e: IOException) {
+            staging.deleteRecursively()
+            throw IllegalArgumentException("cannot read archive: ${e.message}")
+        }
+
+        val target = File(modulesDir, id!!)
+        if (target.exists()) target.deleteRecursively()
+        if (!staging.renameTo(target)) {
+            staging.copyRecursively(target, overwrite = true)
+            staging.deleteRecursively()
+        }
+        runCatching { File(target, "installed_at") }
+        val withStamp = readProps(target).apply { put("installed_at", nowIso()) }
+        File(target, "module.prop").writeText(
+            withStamp.keys().asSequence()
+                .filter { it != "installed_at" }
+                .joinToString("\n") { "$it=${withStamp.optString(it)}" } + "\n",
+        )
+        event("module_install", "module" to id, "version" to props.optString("version", "?"))
+        return JSONObject().put("id", id).put("installed", true)
+            .put("version", props.optString("version", "?")).put("root", target.absolutePath)
+    }
+
+    /** The mount plan this device *would* use. Computed from what is enabled. */
+    fun mountPlan(): JSONObject {
+        val mounts = JSONArray()
+        for (mDir in modulesDir.listFiles()?.filter { it.isDirectory } ?: emptyList()) {
+            if (File(mDir, "disable").exists()) continue
+            val props = readProps(mDir)
+            val points = mountPointsOf(mDir)
+            if (points.isEmpty()) continue
+            for (p in points) {
+                mounts.put(
+                    JSONObject()
+                        .put("module", props.optString("id", mDir.name))
+                        .put("target", p)
+                        .put("source", File(mDir, p.trimStart('/')).absolutePath)
+                        .put("mode", "overlay"),
+                )
+            }
+        }
+        val notes = JSONArray()
+        notes.put("overlayfs preferred; bind-mount fallback when the kernel lacks overlay")
+        notes.put("no metamodule required (ADR-002)")
+        if (mounts.length() == 0) notes.put("no modules mounted")
+        notes.put("built-in engine: plan only, nothing is mounted without root")
+        return JSONObject()
+            .put("backend", backendGet())
+            .put("mounts", mounts)
+            .put("notes", notes)
+    }
+
+    // ------------------------------------------------------------------ grants
+
+    fun grants(): JSONArray = readArray(grantsFile)
+
+    fun grant(pkg: String, uid: Int, profile: JSONObject) {
+        val arr = readArray(grantsFile)
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optString("package") != pkg) out.put(o)
+        }
+        out.put(
+            JSONObject()
+                .put("package", pkg)
+                .put("uid", uid)
+                .put("profile", profile)
+                .put("granted_at", nowIso()),
+        )
+        writeArray(grantsFile, out)
+        event("grant", "package" to pkg, "uid" to uid)
+    }
+
+    fun revoke(pkg: String): Boolean {
+        val arr = readArray(grantsFile)
+        val out = JSONArray()
+        var removed = false
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optString("package") == pkg) removed = true else out.put(o)
+        }
+        if (removed) {
+            writeArray(grantsFile, out)
+            event("revoke", "package" to pkg)
+        }
+        return removed
+    }
+
+    // ------------------------------------------------------------------ repos
+
+    fun repos(): JSONArray = readArray(reposFile)
+
+    fun repoAdd(name: String, url: String) {
+        if (!URL_RE.matches(url)) throw IllegalArgumentException("repo url must be http(s)")
+        val arr = readArray(reposFile)
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optString("name") != name) out.put(o)
+        }
+        out.put(JSONObject().put("name", name).put("url", url).put("enabled", true))
+        writeArray(reposFile, out)
+        event("repo_add", "repo" to name)
+    }
+
+    fun repoRemove(name: String) {
+        val arr = readArray(reposFile)
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            if (o.optString("name") != name) out.put(o)
+        }
+        writeArray(reposFile, out)
+        event("repo_remove", "repo" to name)
+    }
+
+    /**
+     * Fetch every enabled repo index and merge into store entries.
+     *
+     * Shapes accepted, same as store.py: a bare array, `{modules:[...]}`, or
+     * `{modules:{<id>:{...}}}`; `zipUrl` / `download` / `zip` / `zipUrlAlt`
+     * aliases; `versionCode` / `version_code`.
+     */
+    fun backendsJson(): String = compose().toString(2)
+
+    fun repoRefresh(): JSONObject {
+        val available = JSONArray()
+        val updates = JSONArray()
+        val seen = JSONArray()
+        val errors = JSONArray()
+        val installed = installedVersions()
+        val repos = repos()
+        for (i in 0 until repos.length()) {
+            val r = repos.getJSONObject(i)
+            if (!r.optBoolean("enabled", true)) continue
+            val name = r.optString("name")
+            val url = r.optString("url")
+            try {
+                val body = httpGet(url)
+                val list = parseIndex(body)
+                seen.put(
+                    JSONObject().put("name", name).put("url", url).put("count", list.size),
+                )
+                for (e in list) {
+                    val id = e.optString("id")
+                    if (id.isBlank()) continue
+                    val code = e.optInt("versionCode", 0)
+                    val have = installed[id]
+                    e.put("repo", name)
+                    e.put("installed", have != null)
+                    if (have != null) {
+                        e.put("installed_version", have.optString("version", ""))
+                        val newer = code > have.optInt("versionCode", 0)
+                        e.put("update_available", newer)
+                        if (newer) updates.put(e)
+                    }
+                    available.put(e)
+                }
+            } catch (e: Exception) {
+                errors.put(JSONObject().put("repo", name).put("error", e.message ?: "fetch failed"))
+            }
+        }
+        // cache so the Store screen keeps working offline, like the daemon's snapshot
+        writeJson(
+            File(storeDir, "snapshot.json"),
+            JSONObject().put("at", nowIso()).put("available", available)
+                .put("updates", updates).put("errors", errors),
+        )
+        event("repo_refresh", "entries" to available.length())
+        // Same key names as `omnirootd repo refresh`: repos / available / updates / errors.
+        return JSONObject()
+            .put("repos", seen)
+            .put("available", available)
+            .put("updates", updates)
+            .put("errors", errors)
+    }
+
+    fun cachedSnapshot(): JSONObject = readJson(File(storeDir, "snapshot.json"))
+
+    // ------------------------------------------------------------------ CLI shim
+    //
+    // [OmnirootClient] builds argument vectors like ["module","list"] and hands
+    // them to the daemon. When the daemon cannot start, it hands the *same*
+    // vector here, so there is exactly one place that knows the command grammar
+    // and one place that parses the reply. Anything not implemented throws --
+    // silently faking a command would be worse than failing.
+
+    fun emit(args: List<String>): String {
+        require(args.isNotEmpty()) { "empty command" }
+        val cmd = args[0]
+        val action = args.getOrNull(1)
+        return when (cmd) {
+            "health" -> healthJson()
+            "backends" -> backendsJson()
+            "backend" -> when (action) {
+                "get" -> backendGet()
+                "set" -> {
+                    backendSet(args.getOrNull(2))
+                    backendGet()
+                }
+                else -> throw IllegalArgumentException("backend $action")
+            }
+            "caps" -> capsJson()
+            "mount-plan" -> mountPlan().toString(2)
+            "module" -> when (action) {
+                "list" -> moduleList().toString(2)
+                "enable" -> {
+                    val id = args.getOrNull(2) ?: throw IllegalArgumentException("no module")
+                    moduleSetEnabled(id, true)
+                    JSONObject().put("id", id).put("enabled", true).toString(2)
+                }
+                "disable" -> {
+                    val id = args.getOrNull(2) ?: throw IllegalArgumentException("no module")
+                    moduleSetEnabled(id, false)
+                    JSONObject().put("id", id).put("enabled", false).toString(2)
+                }
+                "remove" -> {
+                    val id = args.getOrNull(2) ?: throw IllegalArgumentException("no module")
+                    moduleRemove(id)
+                    JSONObject().put("id", id).put("removed", true).toString(2)
+                }
+                "install" -> {
+                    val p = args.getOrNull(2) ?: throw IllegalArgumentException("no archive")
+                    moduleInstall(p).toString(2)
+                }
+                else -> throw IllegalArgumentException("module $action")
+            }
+            "grants" -> grants().toString(2)
+            "grant" -> {
+                val pkg = flag(args, "--pkg") ?: throw IllegalArgumentException("no --pkg")
+                val uid = (flag(args, "--uid") ?: "0").toIntOrNull() ?: 0
+                val profile = flag(args, "--profile")?.let { runCatching { JSONObject(it) }.getOrNull() }
+                    ?: JSONObject()
+                grant(pkg, uid, profile)
+                JSONObject().put("package", pkg).put("uid", uid).put("profile", profile).toString(2)
+            }
+            "revoke" -> {
+                val pkg = flag(args, "--pkg") ?: throw IllegalArgumentException("no --pkg")
+                JSONObject().put("package", pkg).put("revoked", revoke(pkg)).toString(2)
+            }
+            "repo" -> when (action) {
+                "list" -> repos().toString(2)
+                "add" -> {
+                    val name = args.getOrNull(2) ?: throw IllegalArgumentException("no name")
+                    val url = flag(args, "--url") ?: throw IllegalArgumentException("no --url")
+                    repoAdd(name, url)
+                    repos().toString(2)
+                }
+                "remove" -> {
+                    val name = args.getOrNull(2) ?: throw IllegalArgumentException("no name")
+                    repoRemove(name)
+                    repos().toString(2)
+                }
+                "refresh" -> repoRefresh().toString(2)
+                else -> throw IllegalArgumentException("repo $action")
+            }
+            "store" -> when (action) {
+                "install" -> {
+                    val url = args.getOrNull(2) ?: throw IllegalArgumentException("no url")
+                    storeInstall(url, flag(args, "--sha256")).toString(2)
+                }
+                "update-all" -> updateAll(args.contains("--dry-run")).toString(2)
+                else -> throw IllegalArgumentException("store $action")
+            }
+            "boot" -> when (action) {
+                "status" -> bootStatus().toString(2)
+                "good" -> {
+                    bootGood()
+                    JSONObject().put("ok", true).toString(2)
+                }
+                "start" -> {
+                    bootStart()
+                    bootStatus().toString(2)
+                }
+                else -> throw IllegalArgumentException("boot $action")
+            }
+            "events" -> {
+                val limit = (flag(args, "--limit") ?: "50").toIntOrNull() ?: 50
+                eventsJson(limit, flag(args, "--kind"))
+            }
+            "migrate" -> JSONObject()
+                .put("flavour", action ?: "?")
+                .put("from", flag(args, "--from") ?: "")
+                .put("modules_imported", JSONArray())
+                .put("grants_imported", 0)
+                .put("skipped", JSONArray("built-in engine cannot read another root manager's database"))
+                .toString(2)
+            else -> throw IllegalArgumentException("command '$cmd' is not implemented by the built-in engine")
+        }
+    }
+
+    private fun flag(args: List<String>, name: String): String? {
+        val i = args.indexOf(name)
+        return if (i >= 0 && i + 1 < args.size) args[i + 1] else null
+    }
+
+    private fun installedVersions(): Map<String, JSONObject> =
+        moduleList().let { arr ->
+            (0 until arr.length()).associate { i ->
+                val o = arr.getJSONObject(i)
+                o.optString("id") to o
+            }
+        }
+
+    private fun parseIndex(body: String): List<JSONObject> {
+        val t = body.trim()
+        val out = mutableListOf<JSONObject>()
+        val arr: JSONArray = when {
+            t.startsWith("[") -> JSONArray(t)
+            else -> {
+                val o = JSONObject(t)
+                when (val m = o.opt("modules")) {
+                    is JSONArray -> m
+                    is JSONObject -> {
+                        val a = JSONArray()
+                        m.keys().forEach { k ->
+                            val v = m.optJSONObject(k) ?: JSONObject()
+                            if (!v.has("id")) v.put("id", k)
+                            a.put(v)
+                        }
+                        a
+                    }
+                    else -> JSONArray()
+                }
+            }
+        }
+        for (i in 0 until arr.length()) {
+            val raw = arr.optJSONObject(i) ?: continue
+            val mid = raw.optString("id").ifBlank {
+                raw.optString("moduleId").ifBlank { raw.optString("name") }
+            }
+            if (mid.isBlank()) continue
+            val zip = raw.optString("zipUrl").ifBlank {
+                raw.optString("download").ifBlank {
+                    raw.optString("zip").ifBlank { raw.optString("zipUrlAlt") }
+                }
+            }
+            out += JSONObject()
+                .put("id", mid.trim())
+                .put("name", raw.optString("name").ifBlank {
+                    raw.optString("moduleName").ifBlank { mid }
+                })
+                .put("version", raw.optString("version").ifBlank {
+                    raw.optString("versionName").ifBlank { "?" }
+                })
+                .put("versionCode", raw.optInt("versionCode", raw.optInt("version_code", 0)))
+                .put("author", raw.optString("author"))
+                .put("description", raw.optString("description").trim())
+                .put("zip", zip)
+                .put("sha256", raw.optString("sha256").lowercase())
+        }
+        return out
+    }
+
+    // ------------------------------------------------------------------ store
+
+    /**
+     * Download and install a store entry.
+     *
+     * SHA-256 is enforced whenever the index supplies one: an unverified zip is
+     * arbitrary code that a later boot would run, so a mismatch must not fall
+     * through to "installed anyway".
+     */
+    fun storeInstall(zipUrl: String, sha256: String?): JSONObject {
+        if (!URL_RE.matches(zipUrl)) throw IllegalArgumentException("bad zip url")
+        val dest = File(storeDir, "download.zip")
+        val bytes = httpGetBytes(zipUrl, MAX_ZIP_BYTES)
+        if (!sha256.isNullOrBlank()) {
+            val got = sha256Of(bytes)
+            if (!got.equals(sha256.trim(), ignoreCase = true)) {
+                throw IllegalArgumentException("sha256 mismatch: got $got")
+            }
+        }
+        dest.writeBytes(bytes)
+        val r = moduleInstall(dest.absolutePath)
+        r.put("sha256_verified", !sha256.isNullOrBlank())
+        return r
+    }
+
+    fun updateAll(dryRun: Boolean): JSONObject {
+        val snap = cachedSnapshot()
+        val entries = snap.optJSONArray("updates") ?: JSONArray()
+        val updated = JSONArray()
+        val skipped = JSONArray()
+        val failed = JSONArray()
+        for (i in 0 until entries.length()) {
+            val e = entries.getJSONObject(i)
+            val zip = e.optString("zip")
+            if (zip.isBlank()) {
+                skipped.put(JSONObject().put("id", e.optString("id")).put("why", "no download url"))
+                continue
+            }
+            if (dryRun) {
+                updated.put(
+                    JSONObject().put("id", e.optString("id"))
+                        .put("to", e.optString("version")).put("dry_run", true),
+                )
+                continue
+            }
+            runCatching { storeInstall(zip, e.optString("sha256")) }
+                .onSuccess {
+                    updated.put(JSONObject().put("id", e.optString("id")).put("to", e.optString("version")))
+                }
+                .onFailure {
+                    failed.put(
+                        JSONObject().put("id", e.optString("id"))
+                            .put("error", it.message ?: "failed"),
+                    )
+                }
+        }
+        event("store_update_all", "updated" to updated.length(), "failed" to failed.length())
+        // Same keys as `omnirootd store update-all`: updated / skipped / failed.
+        return JSONObject().put("updated", updated).put("skipped", skipped).put("failed", failed)
+    }
+
+    // ------------------------------------------------------------------ boot
+
+    fun bootStatus(): JSONObject {
+        val o = readJson(bootFile)
+        val count = o.optInt("boot_count", 0)
+        val limit = o.optInt("limit", 3)
+        return JSONObject()
+            .put("boot_count", count)
+            .put("limit", limit)
+            .put("last_good_boot", o.optLong("last_good_boot", 0))
+            .put("should_quarantine", count >= limit && limit > 0)
+    }
+
+    fun bootStart(limit: Int = 3) {
+        val o = readJson(bootFile)
+        val count = o.optInt("boot_count", 0) + 1
+        o.put("boot_count", count)
+        o.put("limit", limit)
+        writeJson(bootFile, o)
+        if (count >= limit && limit > 0) {
+            // Same choice Magisk makes: disable everything that is enabled rather
+            // than leaving a bootloop running.
+            var disabled = 0
+            for (d in modulesDir.listFiles()?.filter { it.isDirectory } ?: emptyList()) {
+                if (!File(d, "disable").exists()) {
+                    File(d, "disable").writeText("")
+                    disabled++
+                }
+            }
+            event("quarantine", "disabled" to disabled, "boot_count" to count)
+        }
+    }
+
+    fun bootGood() {
+        val o = readJson(bootFile)
+        o.put("last_good_boot", System.currentTimeMillis())
+        o.put("boot_count", 0)
+        writeJson(bootFile, o)
+        event("boot_good")
+    }
+
+    // ------------------------------------------------------------------ http
+
+    private fun httpGet(url: String): String =
+        httpGetBytes(url, MAX_INDEX_BYTES).toString(Charsets.UTF_8)
+
+    private fun httpGetBytes(url: String, max: Long): ByteArray {
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15000
+                readTimeout = 30000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "omniroot-manager/0.2")
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) throw IOException("HTTP $code from $url")
+            val buf = java.io.ByteArrayOutputStream()
+            conn.inputStream.use { input ->
+                val chunk = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = input.read(chunk)
+                    if (n < 0) break
+                    total += n
+                    if (total > max) throw IOException("response larger than $max bytes")
+                    buf.write(chunk, 0, n)
+                }
+            }
+            return buf.toByteArray()
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun sha256Of(b: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(b)
+            .joinToString("") { "%02x".format(it) }
+
+    companion object {
+        private const val MAX_ZIP_BYTES = 64L * 1024 * 1024
+        private const val MAX_UNCOMPRESSED_BYTES = 256L * 1024 * 1024
+        private const val MAX_INDEX_BYTES = 8L * 1024 * 1024
+        private val ID_RE = Regex("^[A-Za-z0-9._-]{1,64}$")
+        private val URL_RE = Regex("^https?://\\S+$", RegexOption.IGNORE_CASE)
+    }
+}

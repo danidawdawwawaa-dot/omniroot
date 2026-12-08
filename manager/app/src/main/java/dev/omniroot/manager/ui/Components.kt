@@ -120,10 +120,11 @@ fun SectionHeader(
     }
 }
 
-/** Status dot for module/boot state. */
+/** Status dot for module/boot state. `tint` overrides the default colours. */
 @Composable
-fun StatusDot(ok: Boolean, modifier: Modifier = Modifier) {
-    val color = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+fun StatusDot(ok: Boolean, modifier: Modifier = Modifier, tint: Color? = null) {
+    val color = tint ?: if (ok) MaterialTheme.colorScheme.primary
+    else MaterialTheme.colorScheme.error
     Box(
         modifier.size(8.dp).clip(CircleShape).background(color),
     )

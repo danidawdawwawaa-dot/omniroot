@@ -18,6 +18,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -29,7 +30,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.omniroot.manager.OmnirootClient
-import dev.omniroot.manager.OmnirootClient.Backend
 import dev.omniroot.manager.OmnirootClient.Caps
 import dev.omniroot.manager.OmnirootClient.Module
 import kotlinx.coroutines.launch
@@ -43,7 +43,7 @@ fun StatusScreen(
     onMessage: (UiMessage) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var backend by remember { mutableStateOf(Backend.Userspace) }
+    var stack by remember { mutableStateOf(OmnirootClient.Stack.empty) }
     var caps by remember { mutableStateOf<Caps?>(null) }
     var health by remember { mutableStateOf<OmnirootClient.Health?>(null) }
     var plan by remember { mutableStateOf("") }
@@ -57,7 +57,7 @@ fun StatusScreen(
         missing = null
         runCatching {
             health = client.health()
-            backend = health!!.backend
+            stack = client.stack()
             caps = client.caps()
             plan = client.mountPlan()
             boot = client.bootStatus()
@@ -132,7 +132,13 @@ fun StatusScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            BackendCard(backend, caps, health, loading)
+            StackCard(stack, caps, health, loading) { layerId ->
+                scope.launch {
+                    runCatching { client.addLayer(layerId) }
+                        .onSuccess { onMessage(UiMessage("Layer updated")); reload() }
+                        .onFailure { onMessage(UiMessage(it.message ?: "failed", true)) }
+                }
+            }
         }
         item {
             BootGuardCard(boot) {
@@ -164,39 +170,65 @@ fun StatusScreen(
 }
 
 @Composable
-private fun BackendCard(
-    backend: Backend,
+private fun StackCard(
+    stack: OmnirootClient.Stack,
     caps: Caps?,
     health: OmnirootClient.Health?,
     loading: Boolean,
+    onAddLayer: (String?) -> Unit,
 ) {
-    val color = backendColor(backend.id)
     Card(Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Privilege backend", style = MaterialTheme.typography.titleMedium)
-                Chip(backend.id, color)
+                Text("Merged stack", style = MaterialTheme.typography.titleMedium)
+                Chip(stack.mode, modeColor(stack.mode))
             }
-            Text(backend.label, style = MaterialTheme.typography.titleSmall, color = color)
+
             Text(
-                backend.blurb,
+                when (stack.mode) {
+                    "merged" -> "All three layers active — this is the whole point of omniroot."
+                    "partial" -> "Some layers active. The stack works; it can do more."
+                    "single" -> "One layer active."
+                    else -> "No layers active."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (loading) {
-                Text("loading…", style = MaterialTheme.typography.bodySmall)
+
+            if (loading) Text("loading…", style = MaterialTheme.typography.bodySmall)
+
+            // One row per layer, always all three, so the merge is legible even
+            // when a layer is missing — absence is information here.
+            for (l in OmnirootClient.Layer.order) {
+                val active = stack.layers.firstOrNull { it.layer == l }
+                LayerRow(l, active, stack, onAddLayer)
             }
+
+            if (stack.unlocked.isNotEmpty()) {
+                SectionHeader("Only possible merged")
+                for (u in stack.unlocked) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(OmniIcons.Ok, contentDescription = null,
+                             modifier = Modifier.size(14.dp),
+                             tint = MaterialTheme.colorScheme.primary)
+                        Text(u, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+
             health?.let {
                 DetailRow("Modules", it.modules.toString())
                 DetailRow("Root grants", it.grants.toString())
                 DetailRow("Repositories", it.repos.toString())
             }
+
             caps?.let { c ->
-                SectionHeader("Capabilities")
+                SectionHeader("Enforcement")
                 DetailRow("Grant enforced in kernel", yesNo(c.grant))
                 DetailRow("Per-app profile", yesNo(c.profile))
                 DetailRow("Per-app module hiding", yesNo(c.hide))
@@ -204,6 +236,53 @@ private fun BackendCard(
                 DetailRow("Ephemeral auth (no SuperKey)", yesNo(c.ephemeralKey))
                 DetailRow("Zygisk in core", yesNo(c.zygoteHook))
             }
+        }
+    }
+}
+
+/** One capability layer: what it is, who provides it, whether it is live. */
+@Composable
+private fun LayerRow(
+    layer: OmnirootClient.Layer,
+    active: OmnirootClient.ActiveLayer?,
+    stack: OmnirootClient.Stack,
+    onAddLayer: (String?) -> Unit,
+) {
+    val color = active?.let { providerColor(it.provider.id) }
+        ?: MaterialTheme.colorScheme.onSurfaceVariant
+    Column(
+        Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                StatusDot(ok = active?.enforced == true, tint = color)
+                Text(layer.label, style = MaterialTheme.typography.titleSmall)
+            }
+            if (active != null) {
+                Chip(active.provider.label, color)
+            } else {
+                TextButton(onClick = { onAddLayer(layer.id) }) { Text("add") }
+            }
+        }
+        Text(
+            layer.blurb,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        // A layer that is present but not enforcing must say so: on a stock
+        // device the mount layer exists as a plan only.
+        if (active != null && !active.enforced) {
+            Text(
+                "present, not enforced",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+            )
         }
     }
 }

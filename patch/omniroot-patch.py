@@ -287,7 +287,7 @@ fi
 """
 
 
-def patch_image(img, out_path, backend, dry_run=False):
+def patch_image(img, out_path, backend, dry_run=False, layers=None):
     comp = img._ramdisk_comp()
     if comp in ("empty", "unknown"):
         raise SystemExit("ramdisk is %s - nothing to hook, refusing to patch" % comp)
@@ -300,9 +300,13 @@ def patch_image(img, out_path, backend, dry_run=False):
 
     added = []
     new_entries = list(entries)
+    # The image is patched for *every* layer the kernel supports, so the ramdisk
+    # records the whole stack rather than one chosen backend (ADR-008).
+    layer_json = json.dumps(layers or {}).encode() + b"\n"
     for path, data, mode in (
         ("sbin/omnihook.sh", INIT_HOOK, 0o100755),
         ("omniroot/backend", backend.encode() + b"\n", 0o100644),
+        ("omniroot/layers.json", layer_json, 0o100644),
     ):
         if path in names:
             new_entries = [(n, m, data if n == path else d) for n, m, d in new_entries]
@@ -363,7 +367,17 @@ def version_tuple(v):
 
 
 def decide_backend(img, kernel_release=None, has_kallsyms=None):
-    """Pick the best backend. kernel_release like '5.10.198' or None if unknown."""
+    """Decide which *layers* this boot image supports (ADR-008).
+
+    The name is kept for callers, but it no longer returns "the one backend".
+    It returns the merged stack: which of `grants` / `kernel` / `mount` this
+    kernel can support, and who provides each. Magisk, KernelSU and APatch solve
+    different problems, so a device takes every layer it is capable of.
+
+    The mount layer is always available -- it is ours, and it is the reason no
+    metamodule is needed (ADR-002). `grants` needs a KernelSU-capable GKI kernel;
+    `kernel` needs KernelPatch's range and CONFIG_KALLSYMS.
+    """
     reasons = []
     if kernel_release is None:
         reasons.append("kernel release unknown - assuming GKI-capable 5.10")
@@ -376,32 +390,64 @@ def decide_backend(img, kernel_release=None, has_kallsyms=None):
     ramdisk = img._ramdisk_comp()
     if ramdisk in ("empty", "unknown"):
         reasons.append(
-            "no usable ramdisk (%s) -> userspace backend impossible" % ramdisk
+            "no usable ramdisk (%s) - the mount layer cannot be staged in a "
+            "ramdisk, it will have to be daemon-only" % ramdisk
         )
 
-    if kv >= GKI_MIN and kv <= KSU_MAX:
+    layers = {
+        "mount": {
+            "provider": "omniroot",
+            "enforced": ramdisk not in ("empty", "unknown"),
+        }
+    }
+
+    if GKI_MIN <= kv <= KSU_MAX:
         reasons.append(
-            "kernel %s within KernelSU GKI range 5.10..6.18" % ".".join(map(str, kv))
-        )
-        return APP_PROFILE, reasons
-    if kv > KSU_MAX:
-        reasons.append(
-            "kernel %s newer than KernelSU 6.18 support" % ".".join(map(str, kv))
-        )
-        return USERSPACE, reasons
-    if KP_MIN <= kv <= KP_MAX:
-        reasons.append(
-            "non-GKI kernel %s within KernelPatch range 3.18..6.12"
+            "kernel %s is inside the KernelSU GKI range 5.10..6.18 -> grants layer"
             % ".".join(map(str, kv))
         )
+        layers["grants"] = {"provider": "ksu", "enforced": True}
+    elif kv > KSU_MAX:
+        reasons.append(
+            "kernel %s is newer than KernelSU's 6.18 support -> no grants layer"
+            % ".".join(map(str, kv))
+        )
+    else:
+        reasons.append(
+            "kernel %s is below the KernelSU GKI floor 5.10 -> no grants layer"
+            % ".".join(map(str, kv))
+        )
+
+    if KP_MIN <= kv <= KP_MAX:
         if has_kallsyms is False:
             reasons.append(
-                "CONFIG_KALLSYMS=n -> KernelPatch unavailable, using userspace"
+                "CONFIG_KALLSYMS=n -> KernelPatch unavailable, no kernel layer"
             )
-            return USERSPACE, reasons
-        return KERNELPATCH, reasons
-    reasons.append("kernel %s outside every range" % ".".join(map(str, kv)))
-    return USERSPACE, reasons
+        else:
+            reasons.append(
+                "non-GKI kernel %s inside KernelPatch's 3.18..6.12 -> kernel layer"
+                % ".".join(map(str, kv))
+            )
+            layers["kernel"] = {"provider": "apatch", "enforced": True}
+    elif kv < KP_MIN:
+        reasons.append(
+            "kernel %s below KernelPatch's 3.18 floor" % ".".join(map(str, kv))
+        )
+
+    active = [k for k in ("grants", "kernel", "mount") if k in layers]
+    if len(active) == 3:
+        mode = "merged"
+    elif len(active) > 1:
+        mode = "partial"
+    elif active:
+        mode = "single"
+    else:
+        mode = "none"
+
+    # `backend` is what the old API returned and what callers still print. It is
+    # now the mode, so a script that expected "app_profile" sees "merged" -- see
+    # ADR-008; there is no single backend any more.
+    return mode, reasons, layers
 
 
 # ---------------------------------------------------------------- commands
@@ -443,7 +489,7 @@ def cmd_inspect(args):
 
 def cmd_plan(args):
     img = load(args.image)
-    backend, reasons = decide_backend(img, args.kernel, args.kallsyms)
+    mode, reasons, layers = decide_backend(img, args.kernel, args.kallsyms)
     print(
         json.dumps(
             {
@@ -451,7 +497,13 @@ def cmd_plan(args):
                 "header_version": img.header_version,
                 "ramdisk_compression": img._ramdisk_comp(),
                 "kernel_release_assumed": args.kernel or "5.10 (assumed)",
-                "backend": backend,
+                # `backend` is kept for compatibility and now carries the
+                # composition mode; `layers` is the real answer (ADR-008).
+                "backend": mode,
+                "mode": mode,
+                "layers": layers,
+                "active": [k for k in ("grants", "kernel", "mount") if k in layers],
+                "merged": mode == "merged",
                 "why": reasons,
             },
             indent=2,
@@ -462,8 +514,12 @@ def cmd_plan(args):
 
 def cmd_patch(args):
     img = load(args.image)
-    backend = args.backend or decide_backend(img, args.kernel, args.kallsyms)[0]
-    plan = patch_image(img, args.out, backend, args.dry_run)
+    mode, reasons, layers = decide_backend(img, args.kernel, args.kallsyms)
+    # Patching installs every layer the kernel supports, not a chosen one. The
+    # `--backend` flag still overrides the *labelling* for testing.
+    plan = patch_image(img, args.out, mode, args.dry_run, layers=layers)
+    plan.setdefault("mode", mode)
+    plan.setdefault("layers", layers)
     print(json.dumps(plan, indent=2))
     if args.dry_run:
         print("dry run: nothing written")

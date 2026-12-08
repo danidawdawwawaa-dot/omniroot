@@ -1,5 +1,6 @@
 package dev.omniroot.manager
 
+import dev.omniroot.manager.core.LocalState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -18,26 +19,88 @@ import java.io.IOException
 class OmnirootClient(
     private val binary: String = "/data/adb/omniroot/omnirootd",
     private val stateDir: String = "/data/adb/omniroot",
+    /**
+     * The built-in engine, used when [binary] cannot run (stock device, or the
+     * app installed before omniroot itself). Null means "daemon only".
+     */
+    private val local: LocalState? = null,
 ) {
     // ---------------------------------------------------------------- models
 
-    enum class Backend(val id: String, val label: String, val blurb: String) {
-        AppProfile(
-            "app_profile", "KernelSU model",
-            "Per-app uid/gid/caps/SELinux enforced in the kernel",
+    /**
+     * A capability *layer*, contributed by one upstream.
+     *
+     * The app used to model the three upstreams as alternatives you pick
+     * between. They are not: KernelSU governs authorisation, APatch loads kernel
+     * payloads, Magisk (and our own engine) supplies the filesystem layer. A
+     * device runs all three at once and the merged stack is strictly more
+     * capable. `Provider` is who contributed a layer, not a choice.
+     */
+    enum class Layer(val id: String, val label: String, val blurb: String, val defaultProvider: Provider) {
+        Grants(
+            "grants", "Authorisation",
+            "Per-app uid/gid/capabilities/SELinux, enforced at the syscall boundary",
+            Provider.Ksu,
         ),
-        KernelPatch(
-            "kernelpatch", "APatch model",
-            "Kernel binary patched in boot.img; KPM modules available",
+        Kernel(
+            "kernel", "Kernel payloads",
+            "Loadable kernel modules on a patched or LKM-capable kernel",
+            Provider.Apatch,
         ),
-        Userspace(
-            "userspace", "Magisk model",
-            "Userspace enforcement — works on any kernel",
+        Mount(
+            "mount", "Filesystem",
+            "Systemless module mounts — overlayfs, or bind where the kernel lacks it",
+            Provider.Omniroot,
         );
 
         companion object {
-            fun of(id: String): Backend =
-                entries.firstOrNull { it.id == id.trim() } ?: Userspace
+            fun of(id: String): Layer? = entries.firstOrNull { it.id == id.trim() }
+
+            /** Evaluation order: authorisation gates, then kernel, then mounts. */
+            val order: List<Layer> = listOf(Grants, Kernel, Mount)
+        }
+    }
+
+    enum class Provider(val id: String, val label: String) {
+        Ksu("ksu", "KernelSU"),
+        Apatch("apatch", "APatch"),
+        Magisk("magisk", "Magisk"),
+        Omniroot("omniroot", "omniroot");
+
+        companion object {
+            fun of(id: String): Provider? = entries.firstOrNull { it.id == id.trim() }
+        }
+    }
+
+    /** One active layer, as the daemon reports it. */
+    data class ActiveLayer(
+        val layer: Layer,
+        val provider: Provider,
+        /** False means the layer is planned/known but nothing is enforced. */
+        val enforced: Boolean,
+    )
+
+    /**
+     * The composed stack.
+     *
+     * [mode] is the single string the daemon has always printed (`merged`,
+     * `partial`, `single`, `none`) so old callers keep working; [layers] is the
+     * detail that makes the merge visible.
+     */
+    data class Stack(
+        val mode: String,
+        val layers: List<ActiveLayer>,
+        val missing: List<Layer>,
+        val unlocked: List<String>,
+        val summary: String = "",
+    ) {
+        val merged: Boolean get() = mode == "merged"
+        val anyEnforced: Boolean get() = layers.any { it.enforced }
+        fun has(l: Layer): Boolean = layers.any { it.layer == l }
+        fun providerOf(l: Layer): Provider? = layers.firstOrNull { it.layer == l }?.provider
+
+        companion object {
+            val empty = Stack("none", emptyList(), Layer.order, emptyList())
         }
     }
 
@@ -103,7 +166,7 @@ class OmnirootClient(
     )
 
     data class Health(
-        val backend: Backend,
+        val mode: String,
         val modules: Int,
         val grants: Int,
         val repos: Int,
@@ -134,19 +197,64 @@ class OmnirootClient(
         val proc = try {
             ProcessBuilder(cmd).redirectErrorStream(true).start()
         } catch (e: IOException) {
-            throw DaemonMissing(
-                "omnirootd is not installed at $binary — install omniroot first " +
-                    "(${e.message ?: e.javaClass.simpleName})",
-            )
+            return@withContext localOrMissing(args.toList(), e.message)
         } catch (e: SecurityException) {
-            throw DaemonMissing("not permitted to run $binary (${e.message ?: "denied"})")
+            return@withContext localOrMissing(args.toList(), e.message)
         }
         val out = proc.inputStream.bufferedReader().use(BufferedReader::readText)
         val code = proc.waitFor()
         if (code != 0) {
+            // A daemon that exists but cannot serve (wrong ABI, missing python3 on
+            // an older build) is still "not installed" from the user's point of
+            // view, so try the built-in engine before failing the screen.
+            if (localAvailable() && looksUnusable(out)) {
+                return@withContext localOrMissing(args.toList(), out.trim())
+            }
             throw DaemonError("omnirootd ${args.joinToString(" ")} failed ($code): ${out.trim()}")
         }
         out
+    }
+
+    /**
+     * Run the command against the built-in engine, or report the daemon missing.
+     *
+     * This is the whole point of [LocalState]: every screen keeps working on a
+     * stock device instead of showing a shell diagnostic.
+     */
+    private fun localOrMissing(args: List<String>, why: String?): String {
+        val engine = local
+        if (engine != null) {
+            try {
+                return engine.emit(args)
+            } catch (e: UnsupportedOperationException) {
+                throw DaemonMissing("built-in engine cannot '$args': ${e.message}")
+            } catch (e: IllegalArgumentException) {
+                throw DaemonError("built-in engine rejected '$args': ${e.message}")
+            } catch (e: Exception) {
+                throw DaemonError("built-in engine failed on '$args': ${e.message}")
+            }
+        }
+        throw DaemonMissing(
+            "omnirootd is not installed at $binary — install omniroot first " +
+                "(${why ?: "binary not found"})",
+        )
+    }
+
+    private fun localAvailable(): Boolean = local != null
+
+    /**
+     * Does this daemon output mean "cannot work here", as opposed to a real
+     * command error? Only the former should silently fall back to the in-app
+     * engine — a genuine refusal must still surface.
+     */
+    private fun looksUnusable(out: String): Boolean {
+        val t = out.lowercase()
+        return t.contains("no module named") ||
+            t.contains("python3") && t.contains("not found") ||
+            t.contains("exec format error") ||
+            t.contains("permission denied") ||
+            t.contains("cannot execute") ||
+            t.contains("bad cpu type")
     }
 
     private suspend fun execJson(vararg args: String): String = exec(*args).trim()
@@ -156,17 +264,61 @@ class OmnirootClient(
     suspend fun health(): Health {
         val o = JSONObject(execJson("health"))
         return Health(
-            backend = Backend.of(o.optString("backend", "userspace")),
+            mode = o.optString("backend", "none"),
             modules = o.optInt("modules"),
             grants = o.optInt("grants"),
             repos = o.optInt("repos"),
         )
     }
 
-    suspend fun backend(): Backend =
-        Backend.of(exec("backend", "get").trim())
+    /** The composition mode only (`merged` / `partial` / `single` / `none`). */
+    suspend fun backendMode(): String = exec("backend", "get").trim()
 
-    suspend fun setBackend(b: Backend) = exec("backend", "set", b.id).let { }
+    /**
+     * The full merged stack: every active layer and who provides it.
+     *
+     * Falls back to an empty stack if the daemon predates `backends` rather than
+     * throwing, because an older install should still render a usable screen.
+     */
+    suspend fun stack(): Stack {
+        val raw = try {
+            execJson("backends")
+        } catch (e: DaemonMissing) {
+            throw e // both engines failed: the UI must show "not installed"
+        } catch (e: Exception) {
+            // An older daemon without `backends` should still render a usable
+            // screen, so degrade to the mode string it does have.
+            return Stack.empty.copy(mode = runCatching { backendMode() }.getOrDefault("none"))
+        }
+        val o = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return Stack.empty.copy(mode = runCatching { backendMode() }.getOrDefault("none"))
+        val map = o.optJSONObject("layers") ?: JSONObject()
+        val layers = mutableListOf<ActiveLayer>()
+        for (l in Layer.order) {
+            val e = map.optJSONObject(l.id) ?: continue
+            val prov = Provider.of(e.optString("provider")) ?: l.defaultProvider
+            layers += ActiveLayer(l, prov, e.optBoolean("enforced", false))
+        }
+        val missing = (o.optJSONArray("missing")?.toStringList() ?: emptyList())
+            .mapNotNull { Layer.of(it) }
+        val unlocked = o.optJSONArray("unlocked")?.toStringList() ?: emptyList()
+        return Stack(
+            mode = o.optString("mode", "none"),
+            layers = layers,
+            missing = missing,
+            unlocked = unlocked,
+            summary = o.optString("summary", ""),
+        )
+    }
+
+    /** Record that a layer's provider is present; `null` re-probes everything. */
+    suspend fun addLayer(id: String?) {
+        exec("backend", "set", id ?: "merged")
+    }
+
+    /** True when this client is serving from the in-app engine, not the daemon. */
+    fun isBuiltin(): Boolean = local != null
+
 
     suspend fun caps(): Caps {
         val o = JSONObject(execJson("caps"))

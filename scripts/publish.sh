@@ -24,7 +24,9 @@ cd "$ROOT" || exit 1
 REPO_NAME="${REPO_NAME:-omniroot}"
 VISIBILITY="${VISIBILITY:-public}"
 VERSION="${VERSION:-0.1.0}"
-TOKEN_FILE="$HOME/.config/omniroot/github-token"
+# Overridable so the test suite can prove the "no token" path without touching
+# (or reading) the real credential file.
+TOKEN_FILE="${OMNIROOT_TOKEN_FILE:-$HOME/.config/omniroot/github-token}"
 DRY=0
 [ "${1:-}" = "--dry-run" ] && DRY=1
 
@@ -58,9 +60,17 @@ fi
 
 say "running the test suite"
 if [ "$DRY" = 0 ]; then
-  bash "$ROOT/scripts/test.sh" >/tmp/omniroot-test.log 2>&1 || {
-    tail -20 /tmp/omniroot-test.log; die "tests failed, not publishing"; }
-  tail -2 /tmp/omniroot-test.log
+  # test.sh exercises this script (it runs `publish.sh` to check token handling).
+  # Without this guard, publish -> test -> publish -> ... never terminates, which
+  # is exactly what happened: a 66-minute hung run. The outer test run already
+  # proved the suite passes, so skip it.
+  if [ -n "${OMNIROOT_IN_TEST:-}" ]; then
+    say "already inside scripts/test.sh, not re-running it"
+  else
+    OMNIROOT_IN_TEST=1 bash "$ROOT/scripts/test.sh" >/tmp/omniroot-test.log 2>&1 || {
+      tail -20 /tmp/omniroot-test.log; die "tests failed, not publishing"; }
+    tail -2 /tmp/omniroot-test.log
+  fi
 else
   say "[dry-run] skip tests"
 fi

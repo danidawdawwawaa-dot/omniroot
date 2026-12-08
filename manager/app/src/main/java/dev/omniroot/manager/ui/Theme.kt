@@ -58,11 +58,24 @@ private val LightColors = lightColorScheme(
     outline = Color(0xFF6F7976),
 )
 
-/** Colour for a backend chip, so the three backends read at a glance. */
-fun backendColor(id: String, dark: Boolean = false): Color = when (id) {
-    "app_profile" -> if (dark) Color(0xFF9DB9FF) else KernelBlue
-    "kernelpatch" -> if (dark) Color(0xFFFFB68C) else ApatchOrange
+/**
+ * Colour per *provider*, so a layer's origin reads at a glance. The three
+ * upstreams each keep their identity, and the merged stack shows all three
+ * colours side by side — which is the visual point of the merge.
+ */
+fun providerColor(id: String, dark: Boolean = false): Color = when (id) {
+    "ksu" -> if (dark) Color(0xFF9DB9FF) else KernelBlue
+    "apatch" -> if (dark) Color(0xFFFFB68C) else ApatchOrange
+    "magisk" -> if (dark) Color(0xFF7AF7C8) else Color(0xFF00897B)
     else -> if (dark) Color(0xFF6FF7E4) else Color(0xFF00695C)
+}
+
+/** Colour for a composition mode chip. */
+fun modeColor(mode: String, dark: Boolean = false): Color = when (mode) {
+    "merged" -> if (dark) Color(0xFF6FF7E4) else Color(0xFF00695C)
+    "partial" -> if (dark) Color(0xFFE8C07A) else Color(0xFF8D6E00)
+    "single" -> if (dark) Color(0xFFB8C4C0) else Color(0xFF5C6B67)
+    else -> if (dark) Color(0xFFFFB4AB) else Color(0xFFB3261E)
 }
 
 @Composable

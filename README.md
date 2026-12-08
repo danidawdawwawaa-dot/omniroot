@@ -36,16 +36,31 @@ is not installed; it does not crash.
 ## The idea in one paragraph
 
 The three projects already share a module format, a directory layout and a
-script contract — the ecosystem is one. They differ only in **where root is
-enforced**. So: one daemon, one state directory, one manager, one mount engine,
-and the privilege backend becomes a **plugin**. A device gets the best backend it
-can support; the manager does not care which.
+script contract — the ecosystem is one. They differ only in **which layer of the
+problem each one solved**. So: one daemon, one state directory, one manager, and
+all three layers running **at once**.
 
-| Backend | Model | Selected when |
+Magisk, KernelSU and APatch are not three answers to one question. They are three
+different answers:
+
+| Layer | The problem it solves | Provided by |
 |---|---|---|
-| `app_profile` | KernelSU: per-app uid/gid/caps/SELinux enforced in kernel | GKI kernel 5.10 – 6.18, LKM available |
-| `kernelpatch` | APatch: kernel binary patched, KPM loadable | arm64 kernel 3.18 – 6.12 with `CONFIG_KALLSYMS=y` |
-| `userspace` | Magisk: daemon-only enforcement | anything else, always works |
+| `grants` | How the kernel knows an app is allowed — per-app uid/gid/capabilities/SELinux at the syscall boundary | **KernelSU** |
+| `kernel` | How to load kernel code on a locked-down GKI kernel — KPM modules, kernel binary patching | **APatch** |
+| `mount` | How to replace files under `/system` without touching it — overlayfs/bind mounts | **omniroot** (was Magisk's job) |
+
+A device runs every layer it can support. The result is reported as a **mode**:
+
+| Mode | Meaning |
+|---|---|
+| `merged` | all three layers — strictly more capable than any single upstream |
+| `partial` | some layers; the stack works and can do more |
+| `single` | one layer |
+| `none` | no layers |
+
+There is no "pick one" and no fallback. `userspace` is not a degraded
+`app_profile` — it is the filesystem layer, which the other two both still need.
+See [ADR-008](docs/decisions.md).
 
 ## The manager app
 
@@ -54,12 +69,12 @@ the three upstreams, adaptive vector launcher icon (no binary assets).
 
 | Screen | What it does |
 |---|---|
-| **Status** | Which backend this device got, its real capabilities, bootloop guard state, live mount plan |
+| **Status** | Every merged layer and who provides it, what the merge unlocks, bootloop guard state, live mount plan |
 | **Modules** | Installed modules with enable/disable, mount points, script counts |
 | **Store** | Browse module repositories, search, install, per-module update, update-all |
 | **Apps** | Root grants with uid, SELinux context, capabilities, revoke |
 | **Activity** | Audit trail of every state change, filterable, newest first |
-| **Settings** | Switch backend, manage repositories, migrate from Magisk/KernelSU/APatch |
+| **Settings** | Enable/disable individual layers, manage repositories, migrate from Magisk/KernelSU/APatch |
 | **Credits** | Provenance and licence split, per feature |
 
 The app talks to the daemon over one JSON contract
@@ -83,14 +98,14 @@ Full Magisk-compatible lifecycle, not a stub:
 - **Mount planning** — overlay vs stacked-overlay per mount point, conflict
   detection, no metamodule required (ADR-002)
 - **Migration** — import modules and root grants from Magisk, KernelSU or APatch
-- **Activity log** — every mutation (install, enable, grant, backend switch,
+- **Activity log** — every mutation (install, enable, grant, layer change,
   migration, quarantine) appended to `logs/events.jsonl` and readable through
   `omnirootd events`, which is what the app's Activity screen renders
 
 ## What actually runs today
 
 ```bash
-# which backend will a given boot image get?
+# which layers does a given boot image support?
 ./patch/omniroot-patch.py plan boot.img --kernel 5.10.198
 
 # inspect / patch / verify a boot image (header v0–v4)
@@ -116,9 +131,9 @@ Full Magisk-compatible lifecycle, not a stub:
 
 ```
 docs/      design.md · decisions.md (ADRs) · scope.md · merging.md
-patch/     boot image inspector/patcher + backend selection (runs on a PC)
+patch/     boot image inspector/patcher + layer detection (runs on a PC)
 userspace/ omnirootd reference daemon + store.py (repos, safety, boot guard)
-kernel/    ABI contract (omniroot.h) + per-backend build notes
+kernel/    ABI contract (omniroot.h) + per-layer build notes
 manager/   Kotlin/Compose app: drawer + bottom nav, 7 screens, adaptive icon
 dist/      build output (gitignored) - the signed debug APK lives here
 modules/   converter from Magisk/KernelSU/APatch modules

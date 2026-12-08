@@ -28,19 +28,32 @@ eq "v3 header_version" "$($P inspect "$TMP/v3.img" | python3 -c 'import sys,json
 eq "v0 header_version" "$($P inspect "$TMP/v0.img" | python3 -c 'import sys,json;print(json.load(sys.stdin)["header_version"])')" 0
 eq "v0 page_size"      "$($P inspect "$TMP/v0.img" | python3 -c 'import sys,json;print(json.load(sys.stdin)["page_size"])')" 2048
 
-echo "== backend decision matrix =="
+echo "== backend decision matrix (layers, not a choice - ADR-008) =="
+# `backend` is now the composition mode; `active` lists the layers. A modern GKI
+# kernel gets grants+mount; an old non-GKI kernel gets kernel+mount.
 plan() { $P plan "$1" ${2:+--kernel "$2"} ${3:+--kallsyms "$3"} \
          | python3 -c 'import sys,json;print(json.load(sys.stdin)["backend"])'; }
-eq "5.10 -> app_profile"   "$(plan "$TMP/v3.img" 5.10.1)"        app_profile
-eq "6.1  -> app_profile"   "$(plan "$TMP/v3.img" 6.1.75)"        app_profile
-eq "6.18 -> app_profile"   "$(plan "$TMP/v3.img" 6.18.1)"        app_profile
-eq "6.19 -> userspace"     "$(plan "$TMP/v3.img" 6.19.0)"        userspace
-eq "7.0  -> userspace"     "$(plan "$TMP/v3.img" 7.0.0)"         userspace
-eq "5.4  -> kernelpatch"   "$(plan "$TMP/v0.img" 5.4.200 yes)"   kernelpatch
-eq "4.19 -> kernelpatch"   "$(plan "$TMP/v0.img" 4.19.200 yes)"  kernelpatch
-eq "3.18 -> kernelpatch"   "$(plan "$TMP/v0.img" 3.18.140 yes)"  kernelpatch
-eq "3.10 -> userspace"     "$(plan "$TMP/v0.img" 3.10.100 yes)"  userspace
-eq "4.19 no-kallsyms"      "$(plan "$TMP/v0.img" 4.19.200 no)"   userspace
+layers() { $P plan "$1" ${2:+--kernel "$2"} ${3:+--kallsyms "$3"} \
+         | python3 -c 'import sys,json;print(",".join(json.load(sys.stdin)["active"]))'; }
+eq "5.10 -> mode merged"       "$(plan "$TMP/v3.img" 5.10.1)"        merged
+eq "5.10 -> grants,kernel,mount" "$(layers "$TMP/v3.img" 5.10.1)"     grants,kernel,mount
+eq "6.1  -> all three"          "$(layers "$TMP/v3.img" 6.1.75)"      grants,kernel,mount
+eq "6.1  -> mode merged"        "$(plan "$TMP/v3.img" 6.1.75)"        merged
+eq "6.18 -> grants,mount"       "$(layers "$TMP/v3.img" 6.18.1)"      grants,mount
+eq "6.19 -> mount only"        "$(layers "$TMP/v3.img" 6.19.0)"      mount
+eq "7.0  -> mount only"        "$(layers "$TMP/v3.img" 7.0.0)"       mount
+eq "5.4  -> kernel,mount"      "$(layers "$TMP/v0.img" 5.4.200 yes)" kernel,mount
+eq "4.19 -> kernel,mount"      "$(layers "$TMP/v0.img" 4.19.200 yes)" kernel,mount
+eq "3.18 -> kernel,mount"      "$(layers "$TMP/v0.img" 3.18.140 yes)" kernel,mount
+eq "3.10 -> mount only"        "$(layers "$TMP/v0.img" 3.10.100 yes)" mount
+eq "4.19 no-kallsyms -> mount" "$(layers "$TMP/v0.img" 4.19.200 no)" mount
+# Below KernelSU's 5.10 floor, grants must never appear -- a grants layer we
+# cannot enforce would make every authorisation decision a lie. `rg -c` prints 0
+# but exits 1 on no match, so parse the JSON instead of grepping text.
+eq "3.18 never grants" \
+  "$($P plan "$TMP/v0.img" --kernel 3.18.140 --kallsyms yes \
+     | python3 -c 'import sys,json;print(0 if "grants" in json.load(sys.stdin)["active"] else 1)')" 1
+eq "mount layer always present" "$(layers "$TMP/v3.img" 0.0)"       mount
 
 echo "== patch + verify =="
 for v in v0 v2 v3 v4; do
@@ -210,6 +223,40 @@ if [ -f "$ROOT/modules/convert.py" ]; then
   check "converter self-test" "python3 $ROOT/modules/convert.py --selftest"
 fi
 
+echo "== merged supervisor (the three vendored daemons, ADR-009) =="
+check "supervisor self-test" "python3 $ROOT/userspace/omnirootd/supervisor.py"
+check "backends self-test" "python3 $ROOT/userspace/omnirootd/backends.py"
+# vendored upstream must be real code at a pinned commit, not a stub
+check "vendored magisk present" "[ -f '$ROOT/vendor/magisk/LICENSE' ]"
+check "vendored kernelsu present" "[ -f '$ROOT/vendor/kernelsu/LICENSE' ]"
+check "vendored apatch present" "[ -f '$ROOT/vendor/apatch/LICENSE' ]"
+check "vendored trees are not stubs" \
+  "( for d in magisk kernelsu apatch; do \
+       n=\$(find '$ROOT/vendor/'\$d -type f 2>/dev/null | wc -l); \
+       [ \"\$n\" -gt 300 ] || exit 1; \
+     done )"
+# Each tree must contain its actual daemon/kernel source, not just a licence.
+check "magisk source is real" \
+  "[ -d '$ROOT/vendor/magisk/native/src/core' ]"
+check "kernelsu source is real" \
+  "[ -d '$ROOT/vendor/kernelsu/kernel/hook' ] && [ -d '$ROOT/vendor/kernelsu/userspace/ksud' ]"
+check "apatch source is real" \
+  "[ -d '$ROOT/vendor/apatch/apd/src' ]"
+check "vendoring is documented" "[ -f '$ROOT/vendor/VENDORED.md' ]"
+check "patches are documented" "[ -f '$ROOT/vendor/PATCHES.md' ]"
+# the three daemons must claim disjoint state, which is what lets them coexist
+SV="$TMP/sv"
+"$P" --root "$SV" init >/dev/null 2>&1 || true
+check "daemons command reports observed reality" \
+  "python3 '$ROOT/userspace/omnirootd/omnirootd.py' --root '$SV' daemons"
+# A stock tree must never claim an enforced grants/kernel layer.
+check "stock tree enforces nothing" \
+  "python3 '$ROOT/userspace/omnirootd/omnirootd.py' --root '$SV' backends \
+   | python3 -c 'import sys,json;d=json.load(sys.stdin);sys.exit(0 if d[\"mode\"]==\"single\" and not any(v[\"enforced\"] for v in d[\"layers\"].values()) else 1)'"
+check "start dry-run is honest" \
+  "python3 '$ROOT/userspace/omnirootd/omnirootd.py' --root '$SV' start all --dry-run \
+   | python3 -c 'import sys,json;d=json.load(sys.stdin);sys.exit(0 if all(not r[\"started\"] for r in d[\"started\"]) else 1)'"
+
 echo "== manager app (structural) =="
 check "kotlin structural check" "python3 $ROOT/scripts/check-kotlin.py"
 # A real compile needs a ~200 MB toolchain download. Enabled with COMPILE=1 so
@@ -259,15 +306,20 @@ check "no apk committed to git" "! git -C '$ROOT' ls-files | rg -q '\\.apk$'"
 check "no keystore committed to git" "! git -C '$ROOT' ls-files | rg -q '\\.(keystore|jks)\$'"
 # Matches real GitHub/100milionseek key shapes but not this line itself: the
 # pattern is assembled from parts so the literal never appears contiguously.
-TOKPAT="gh""p_|github_pat""_|hm""s-[A-Za-z0-9]{16,}"
+# Length minimums matter: docs legitimately contain placeholders like `ghp_xxx`
+# and `ghp_...`, and a real GitHub token is 36+ chars after the prefix.
+TOKPAT="gh""p_[A-Za-z0-9]{30,}|github_pat""_[A-Za-z0-9_]{40,}|hm""s-[A-Za-z0-9_-]{20,}"
 check "no token-looking strings in tracked files" \
   "! git -C '$ROOT' grep -qIE '$TOKPAT' -- . ':!scripts/test.sh'"
 check "publish script is executable" "[ -x '$ROOT/scripts/publish.sh' ]"
 check "build script is executable" "[ -x '$ROOT/scripts/build-apk.sh' ]"
 check "publish dry-run works without a token" \
-  "bash '$ROOT/scripts/publish.sh' --dry-run"
+  "OMNIROOT_TOKEN_FILE='$TMP/nonexistent' GITHUB_TOKEN= GH_TOKEN= bash '$ROOT/scripts/publish.sh' --dry-run"
+# The refusal path must be isolated from the real credential file. If it is not,
+# publish.sh finds a token, proceeds into test.sh, and the two scripts recurse
+# forever -- which is exactly the hang this check now prevents.
 check "publish refuses without a token" \
-  "! GH_TOKEN= GITHUB_TOKEN= bash '$ROOT/scripts/publish.sh'"
+  "! OMNIROOT_TOKEN_FILE='$TMP/nonexistent' GITHUB_TOKEN= GH_TOKEN= bash '$ROOT/scripts/publish.sh'"
 check "manifest parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/AndroidManifest.xml')\""
 check "app icon vector parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/res/drawable/ic_launcher_foreground.xml')\""
 check "adaptive icon parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml')\""

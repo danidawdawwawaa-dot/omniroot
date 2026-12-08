@@ -13,6 +13,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -26,7 +27,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.omniroot.manager.OmnirootClient
-import dev.omniroot.manager.OmnirootClient.Backend
 import dev.omniroot.manager.OmnirootClient.Repo
 import kotlinx.coroutines.launch
 
@@ -36,7 +36,7 @@ fun SettingsScreen(
     onMessage: (UiMessage) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var backend by remember { mutableStateOf(Backend.Userspace) }
+    var stack by remember { mutableStateOf(OmnirootClient.Stack.empty) }
     var repos by remember { mutableStateOf<List<Repo>?>(null) }
     var newName by remember { mutableStateOf("") }
     var newUrl by remember { mutableStateOf("") }
@@ -46,7 +46,7 @@ fun SettingsScreen(
 
     suspend fun reload() {
         runCatching {
-            backend = client.backend()
+            stack = client.stack()
             repos = client.repos()
         }.onFailure { onMessage(UiMessage(it.message ?: "failed", true)) }
     }
@@ -58,26 +58,41 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                SectionHeader("Privilege backend")
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader("Merged stack")
                 Text(
-                    "Pick which model enforces root. The best backend your kernel " +
-                        "supports is chosen automatically at patch time; this overrides it.",
+                    "omniroot runs all three upstreams at once: KernelSU's " +
+                        "authorisation model, APatch's kernel payloads, and Magisk's " +
+                        "systemless mounts. These are layers, not a choice — a device " +
+                        "with all three is strictly more capable than any one alone.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Backend.entries.forEach { b ->
+                for (l in OmnirootClient.Layer.order) {
+                    val active = stack.layers.firstOrNull { it.layer == l }
                     Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        RadioButton(
-                            selected = backend == b,
-                            onClick = {
+                        // Not a radio group: more than one can be on, which is the
+                        // entire point. A switch says "enable this layer".
+                        Switch(
+                            checked = active != null,
+                            onCheckedChange = { want ->
                                 scope.launch {
-                                    runCatching { client.setBackend(b) }
+                                    val id = when (l) {
+                                        OmnirootClient.Layer.Grants -> "app_profile"
+                                        OmnirootClient.Layer.Kernel -> "kernelpatch"
+                                        OmnirootClient.Layer.Mount -> "userspace"
+                                    }
+                                    runCatching { if (want) client.addLayer(id) else client.addLayer(null) }
                                         .onSuccess {
-                                            onMessage(UiMessage("Backend set to ${b.id}"))
+                                            onMessage(
+                                                UiMessage(
+                                                    if (want) "${l.label} layer added"
+                                                    else "re-probed layers",
+                                                ),
+                                            )
                                             reload()
                                         }
                                         .onFailure {
@@ -86,15 +101,23 @@ fun SettingsScreen(
                                 }
                             },
                         )
-                        Column {
-                            Text(b.label, style = MaterialTheme.typography.bodyMedium)
+                        Column(Modifier.padding(start = 8.dp)) {
+                            Text(l.label, style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                b.blurb,
+                                active?.let { "provided by ${it.provider.label}" }
+                                    ?: l.blurb,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
+                }
+                if (stack.mode != "merged") {
+                    Text(
+                        "Missing: " + stack.missing.joinToString { it.label },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
                 }
             }
         }

@@ -3,6 +3,8 @@ package dev.omniroot.manager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import dev.omniroot.manager.core.LocalState
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -25,7 +27,8 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
         val pending = goAsync()
-        val client = OmnirootClient()
+        val local = LocalState(File(context.filesDir, "omniroot-state"))
+        val client = OmnirootClient(local = local)
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 // If the daemon already tripped the guard it has quarantined the

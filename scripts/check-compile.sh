@@ -185,7 +185,7 @@ rm -rf "$OUT" && mkdir -p "$OUT"
   -cp "$CP" \
   -nowarn \
   -Xplugin="$PLUGIN" \
-  "$SRC"/*.kt "$SRC"/ui/*.kt \
+  "$SRC"/*.kt "$SRC"/ui/*.kt "$SRC"/core/*.kt \
   -d "$OUT" 2>&1 | grep -v '^WARNING' | grep -v '^warning:'
 
 status=${PIPESTATUS[0]}
@@ -198,7 +198,7 @@ fi
 
 # every screen and entry point must have produced a class
 bad=0
-for c in MainActivity BootReceiver OmnirootClient \
+for c in MainActivity BootReceiver OmnirootClient core/LocalState \
          ui/StatusAndModulesKt ui/StoreAndAppsKt ui/ActivityScreenKt \
          ui/SettingsScreenKt ui/CreditsScreenKt ui/ComponentsKt \
          ui/ThemeKt ui/OmniIcons; do
