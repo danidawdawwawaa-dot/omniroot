@@ -12,8 +12,8 @@ android {
         applicationId = "dev.omniroot.manager"
         minSdk = 30          // Android 11+: needed for the LKM / init_boot paths
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.3"
+        versionCode = 4
+        versionName = "0.4"
         resourceConfigurations += listOf("en")
     }
 

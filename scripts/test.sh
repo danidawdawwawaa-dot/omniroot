@@ -343,6 +343,111 @@ PY
     else
       bad "kotlin stdlib not defined in the apk (app would crash on launch)"
     fi
+
+    # DEPENDENCY CLOSURE. The stdlib bug was one instance of a general failure:
+    # a class referenced from the dex but never *defined* in it. That crashes at
+    # runtime with NoClassDefFoundError, and cannot be caught by compiling --
+    # kotlinc/javac only need the class on the compile classpath.
+    #
+    # This resolves every type in the dex type table against the class_defs
+    # table and reports anything missing that is not provided by the Android
+    # platform itself after minSdk 30. It caught:
+    #   - androidx.customview.poolingcontainer.R$id  (library R classes were
+    #     never generated: no --extra-packages, nothing compiled them)
+    #   - androidx.core.viewtree.ViewTree            (savedstate 1.3.0 pinned
+    #     instead of the 1.2.1 that activity 1.9.3 actually asks for)
+    if python3 - "$apk" <<'PY'
+import sys, zipfile, tempfile, os, struct
+
+def uleb(b, o):
+    r = s = 0
+    while True:
+        x = b[o]; o += 1; r |= (x & 0x7f) << s; s += 7
+        if not x & 0x80:
+            return r, o
+
+def parse(path):
+    b = open(path, "rb").read()
+    if b[:4] != b"dex\n":
+        return set(), set()
+    (sis, sio, tis, tio, _p, _po, _f, _fo, _m, _mo, cds, cdo) = struct.unpack_from("<12I", b, 56)
+    def st(i):
+        off = struct.unpack_from("<I", b, sio + 4 * i)[0]
+        n, o = uleb(b, off)
+        return b[o:o + n].decode("utf-8", "replace")
+    types = [st(struct.unpack_from("<I", b, tio + 4 * i)[0]) for i in range(tis)]
+    defined = set()
+    for i in range(cds):
+        defined.add(types[struct.unpack_from("<I", b, cdo + 32 * i)[0]])
+    return set(types), defined
+
+allt, alld = set(), set()
+with tempfile.TemporaryDirectory() as td:
+    with zipfile.ZipFile(sys.argv[1]) as z:
+        for n in [x for x in z.namelist() if x.startswith("classes") and x.endswith(".dex")]:
+            p = os.path.join(td, n)
+            open(p, "wb").write(z.read(n))
+            t, d = parse(p)
+            allt |= t; alld |= d
+
+# Provided by the device/ART boot classpath, or by newer API levels than minSdk.
+OK_PREFIX = ("Landroid/", "Ljava/", "Ljavax/", "Ldalvik/", "Lsun/", "Llibcore/",
+             "Lorg/apache/http/", "Lorg/w3c/dom/", "Lorg/xmlpull/", "Lorg/xml/sax/",
+             "Lorg/json/", "Lcom/google/common/util/concurrent/")
+
+# Genuinely optional code paths, verified unreachable rather than assumed:
+#
+#  androidx.emoji2.text.flatbuffer.* -- emoji2 1.4.0 dropped the flatbuffer
+#  classes from its own AAR but MetadataRepo still declares fields of that type.
+#  The only entry point is EmojiCompat.get(), which this app never calls, and the
+#  androidx.startup InitializationProvider that would call it is not in our merged
+#  manifest (we have no <provider> at all).
+#
+#  androidx.lifecycle.ProcessLifecycleInitializer -- referenced only by
+#  EmojiCompatInitializer, i.e. the same never-run path.
+OK_EXACT = ("Landroidx/emoji2/text/flatbuffer/MetadataItem;",
+            "Landroidx/emoji2/text/flatbuffer/MetadataList;",
+            "Landroidx/lifecycle/ProcessLifecycleInitializer;")
+
+bad = sorted(t for t in allt - alld
+             if t.startswith("L") and t.endswith(";") and not t.startswith(OK_PREFIX)
+             and t not in OK_EXACT)
+if bad:
+    print("unresolved classes in dex:", len(bad))
+    for b in bad[:20]:
+        print("   ", b)
+    sys.exit(1)
+print("dependency closure OK ({} types, {} defined)".format(len(allt), len(alld)))
+PY
+    then
+      ok "apk dependency graph is closed (no missing classes)"
+    else
+      bad "apk has unresolved classes -- it would crash at runtime"
+    fi
+
+    # Library R classes. Compose's own ComposeView constructor reads
+    # androidx.customview.poolingcontainer.R$id on the FIRST frame, so a missing
+    # R class is an instant crash, not a deep-path edge case.
+    if python3 - "$apk" <<'PY'
+import sys, zipfile, tempfile, os
+need = ["Landroidx/core/R$id;", "Landroidx/core/R$string;",
+        "Landroidx/appcompat/R$styleable;",
+        "Landroidx/customview/poolingcontainer/R$id;",
+        "Landroidx/compose/ui/R$id;", "Landroidx/compose/material3/R$string;",
+        "Ldev/omniroot/manager/R$id;"]
+blob = b""
+with zipfile.ZipFile(sys.argv[1]) as z:
+    for n in [x for x in z.namelist() if x.startswith("classes") and x.endswith(".dex")]:
+        blob += z.read(n)
+missing = [w for w in need if w.encode() not in blob]
+if missing:
+    print("missing R classes:", missing); sys.exit(1)
+PY
+    then
+      ok "library R classes are defined in the apk"
+    else
+      bad "library R class missing (ComposeView dies on the first frame)"
+    fi
   else
     bad "apk build"
     tail -15 "$TMP/apk.log" | sed 's/^/       /'

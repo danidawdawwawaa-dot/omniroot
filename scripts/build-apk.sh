@@ -104,7 +104,12 @@ lifecycle-runtime|$GBASE/androidx/lifecycle/lifecycle-runtime-android/2.8.7/life
 lifecycle-runtime-compose|$GBASE/androidx/lifecycle/lifecycle-runtime-compose-android/2.8.7/lifecycle-runtime-compose-android-2.8.7.aar
 lifecycle-viewmodel|$GBASE/androidx/lifecycle/lifecycle-viewmodel-android/2.8.7/lifecycle-viewmodel-android-2.8.7.aar
 lifecycle-viewmodel-savedstate|$GBASE/androidx/lifecycle/lifecycle-viewmodel-savedstate/2.8.7/lifecycle-viewmodel-savedstate-2.8.7.aar
-savedstate|$GBASE/androidx/savedstate/savedstate-android/1.3.0/savedstate-android-1.3.0.aar
+# savedstate MUST be 1.2.1: activity 1.9.3 and lifecycle-viewmodel-savedstate 2.8.7
+# both declare it in their POMs. 1.3.0 is an unsolicited upgrade that changes
+# ViewTreeSavedStateRegistryOwner to require androidx.core.viewtree.ViewTree (a
+# class that exists in no androidx.core version) and pulls in kotlinx.serialization.
+# With 1.3.0 the app dies on the first frame inside ComponentActivityKt.setContent.
+savedstate|$GBASE/androidx/savedstate/savedstate/1.2.1/savedstate-1.2.1.aar
 lifecycle-common|$GBASE/androidx/lifecycle/lifecycle-common-jvm/2.8.7/lifecycle-common-jvm-2.8.7.jar
 annotation|$GBASE/androidx/annotation/annotation-jvm/1.9.1/annotation-jvm-1.9.1.jar
 appcompat|$GBASE/androidx/appcompat/appcompat/1.7.0/appcompat-1.7.0.aar
@@ -142,6 +147,9 @@ concurrent-futures|$GBASE/androidx/concurrent/concurrent-futures/1.2.0/concurren
 lifecycle-livedata|$GBASE/androidx/lifecycle/lifecycle-livedata/2.8.7/lifecycle-livedata-2.8.7.aar
 loader|$GBASE/androidx/loader/loader/1.1.0/loader-1.1.0.aar
 viewpager|$GBASE/androidx/viewpager/viewpager/1.0.0/viewpager-1.0.0.aar
+icons-core|$GBASE/androidx/compose/material/material-icons-core-android/1.7.5/material-icons-core-android-1.7.5.aar
+serialization-core|$MBASE/org/jetbrains/kotlinx/kotlinx-serialization-core-jvm/1.7.3/kotlinx-serialization-core-jvm-1.7.3.jar
+listenablefuture|$MBASE/com/google/guava/listenablefuture/1.0/listenablefuture-1.0.jar
 "
 
 # a truncated AAR still looks non-empty, so verify by unpacking
@@ -149,14 +157,25 @@ good_archive() { [ -s "$1" ] && unzip -t "$1" >/dev/null 2>&1; }
 
 fetch_deps() {
   while IFS='|' read -r name url; do
-    [ -z "${name:-}" ] && continue
-    local ext f
+    case "$name" in \#*|"") continue ;; esac
+    local ext f stamp
     ext="${url##*.}"
     f="$LIBS/$name.$ext"
+    # A dependency that changes version keeps its name, so the cached file would
+    # otherwise never be refetched. Record the URL that produced each cache entry
+    # and invalidate on any change (savedstate 1.3.0 -> 1.2.1 shipped a stale jar
+    # and the APK kept the broken class).
+    stamp="$LIBS/$name.url"
+    if [ -f "$stamp" ] && [ "$(cat "$stamp")" != "$url" ]; then
+      say "cache invalidated for $name (url changed)"
+      rm -f "$f" "$CPDIR/$name.jar" "$stamp"
+      rm -rf "$CACHE/aar/$name"
+    fi
     if ! good_archive "$f"; then
       rm -f "$f"
       curl -sL --max-time 300 --retry 2 -o "$f" "$url" || { say "FAIL $name"; continue; }
       good_archive "$f" || { say "FAIL $name (bad archive)"; rm -f "$f"; continue; }
+      printf '%s' "$url" > "$stamp"
     fi
     if [ "$ext" = "aar" ]; then
       if [ ! -s "$CPDIR/$name.jar" ]; then
@@ -173,10 +192,34 @@ fetch_deps() {
   done <<< "$DEPS"
 }
 
-# resource-bearing libs, in the order aapt2 links them
+# Every dependency that ships res/ must have its resources compiled and linked,
+# not just the handful of "view" libraries. Compose UI, material3, foundation and
+# poolingcontainer all ship res/ and all of their R$* classes are referenced from
+# their own bytecode -- ComposeView's constructor touches
+# androidx.customview.poolingcontainer.R$id on the very first frame. The
+# `--extra-packages` list below must stay in sync with this one.
 RES_LIBS="appcompat appcompat-resources fragment coordinatorlayout drawerlayout
           recyclerview transition customview vectordrawable vectordrawable-animated
-          interpolator core"
+          interpolator core activity activity-compose activity-ktx animation
+          animation-core core-ktx core-runtime cursoradapter dynamicanimation
+          emoji2 emoji2-views-helper foundation foundation-layout graphics-path
+          lifecycle-livedata lifecycle-livedata-core lifecycle-runtime
+          lifecycle-runtime-compose lifecycle-viewmodel lifecycle-viewmodel-savedstate
+          material-ripple material3 poolingcontainer runtime runtime-saveable
+          savedstate startup-runtime tracing ui ui-geometry ui-graphics ui-text
+          ui-unit ui-util versionedparcelable viewpager icons-core"
+
+# R classes for every package whose resource id table is linked in. Without these
+# the library's own code throws NoClassDefFoundError on
+# `androidx.customview.poolingcontainer.R$id` the moment a ComposeView is built.
+RES_R_PACKAGES="androidx.activity androidx.appcompat androidx.appcompat.resources
+                androidx.compose.foundation androidx.compose.material3
+                androidx.compose.ui androidx.compose.ui.graphics
+                androidx.coordinatorlayout androidx.core
+                androidx.customview.poolingcontainer androidx.drawerlayout
+                androidx.fragment androidx.lifecycle.runtime
+                androidx.lifecycle.viewmodel androidx.recyclerview
+                androidx.savedstate androidx.startup androidx.transition"
 
 # ---------------------------------------------------------------- build
 ensure_kotlinc
@@ -200,6 +243,10 @@ for n in $RES_LIBS; do
   fi
   if [ -d "$d" ]; then
     "$BT/aapt2" compile --dir "$d" -o "res/lib-$n.zip" 2>/dev/null || say "skip $n"
+  else
+    # some AARs (customview, loader, vectordrawable, ...) legitimately ship no
+    # res/ directory at all; aapt2 simply has nothing to compile for them.
+    say "no res/ in $n"
   fi
 done
 
@@ -212,6 +259,11 @@ VCODE=$(sed -n 's/.*versionCode *= *\([0-9]*\).*/\1/p' "$GRADLE_FILE" | head -1)
 VNAME=$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' "$GRADLE_FILE" | head -1)
 [ -n "$VCODE" ] && [ -n "$VNAME" ] || die "cannot read versionCode/versionName from $GRADLE_FILE"
 say "version $VNAME ($VCODE) from gradle"
+
+# --extra-packages makes aapt2 emit an R.java for each listed package, using the
+# resource ids it just linked. The classes must then be COMPILED and DEXED (see
+# gen/R below) or the library code that references them still dies at runtime.
+EXTRAPKG=$(echo $RES_R_PACKAGES | tr ' ' ':')
 "$BT/aapt2" link \
   -I "$PLATFORM" \
   --manifest "$APP/AndroidManifest.xml" \
@@ -219,6 +271,7 @@ say "version $VNAME ($VCODE) from gradle"
   res/app.zip res/lib-*.zip \
   --min-sdk-version 30 --target-sdk-version 35 \
   --version-code "$VCODE" --version-name "$VNAME" \
+  --extra-packages "$EXTRAPKG" \
   --auto-add-overlay || die "aapt2 link"
 
 # classpath projects are also needed at compile time. Build the exact jar list
@@ -228,7 +281,7 @@ say "version $VNAME ($VCODE) from gradle"
 CP="$PLATFORM"
 DEXJARS=()
 while IFS='|' read -r name url; do
-  [ -z "${name:-}" ] && continue
+  case "$name" in \#*|"") continue ;; esac
   [ -s "$CPDIR/$name.jar" ] || die "missing jar for $name"
   CP="$CP:$CPDIR/$name.jar"
   DEXJARS+=("$CPDIR/$name.jar")
@@ -251,13 +304,25 @@ say "compiling kotlin + compose"
 [ -d classes/dev/omniroot/manager ] || die "kotlin produced no classes"
 jar cf classes.jar -C classes . || die "jar"
 
+# The R.java files aapt2 just generated (app R + one per --extra-packages entry).
+# They are plain Java with only static int fields, and nothing else compiles them:
+# kotlinc only ever saw the Kotlin sources. Without this the library R classes are
+# referenced from bytecode but absent from the dex.
+say "compiling generated R classes"
+R_SRC=$(find gen -name '*.java' | sort)
+[ -n "$R_SRC" ] || die "aapt2 generated no R.java"
+# shellcheck disable=SC2086
+javac -source 8 -target 8 -nowarn -d rclasses $R_SRC 2>&1 | grep -Ev 'warning:|^Note' || true
+[ -d rclasses ] || die "javac on generated R failed"
+jar cf rclasses.jar -C rclasses . || die "jar rclasses"
+
 say "dexing"
 # D8 emits non-fatal "Warning: ... Unexpected error during rewriting of Kotlin
 # metadata" because D8 is older than kotlin 2.2 - metadata is cosmetic at
 # runtime, so only real failures matter. Read D8's exit code, not its chatter.
 java -Xmx2g -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 \
   --min-api 30 --lib "$PLATFORM" --output dex \
-  classes.jar "${DEXJARS[@]}" >dex.log 2>&1
+  classes.jar rclasses.jar "${DEXJARS[@]}" >dex.log 2>&1
 d8rc=$?
 grep -E "^(Error|FAILURE)" dex.log | head -10
 [ "$d8rc" -eq 0 ] || die "d8 exited $d8rc"
@@ -306,12 +371,18 @@ if not any(n.endswith(".dex") for n in names):
 
 # Regression: material-icons-extended is 36 MB / 11,105 classes and was once
 # shipped wholesale in this APK because dexing globbed the whole cache. It must
-# never come back. Compose only generates icon classes when they are touched, so
-# an untouched one being present means the artifact was dexed after all.
-for gone in (b"androidx/compose/material/icons/filled/AccountBox",
-             b"androidx/compose/material/icons/filled/AccessAlarm"):
+# never come back. We DO ship material-icons-core now (a dependency of
+# material3), which contains a few dozen icons including AccountBox -- so the
+# guard tests for an icon that exists ONLY in the extended set, and checks the
+# total class count of that package.
+for gone in (b"androidx/compose/material/icons/filled/AccessAlarmKt",
+             b"androidx/compose/material/icons/filled/AccessibilityKt",
+             b"androidx/compose/material/icons/filled/AccountBalanceWalletKt"):
     if gone in blob:
-        print("removed dependency is back in the dex:", gone.decode()); sys.exit(1)
+        print("material-icons-extended is back in the dex:", gone.decode()); sys.exit(1)
+icon_classes = blob.count(b"Landroidx/compose/material/icons/")
+if icon_classes > 2000:
+    print("too many material-icon classes dexed:", icon_classes); sys.exit(1)
 PY
 
 printf '\nAPK: %s (%s)\n' "$OUT" "$(du -h "$OUT" | cut -f1)"
