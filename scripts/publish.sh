@@ -161,7 +161,7 @@ print(json.dumps({
         "anything; without it the app opens and says so. There is no flashable boot\n"
         "image yet - the kernel backend is the remaining work, see docs/scope.md.\n\n"
         "Signed with a self-signed debug key, so sideload only:\n"
-        "`adb install omniroot-manager-debug.apk`"
+        f"`adb install omniroot-manager-{ver}.apk`"
     ),
     "draft": False,
     "prerelease": True,
@@ -173,10 +173,12 @@ REL_ID=$(curl -sf "${auth[@]}" -X POST "$API/repos/$OWNER/$REPO_NAME/releases" \
   || die "release creation failed"
 say "release id $REL_ID"
 
+# The asset carries the version so a downloaded file says which release it is;
+# v0.1/v0.2/v0.3 used that convention and `-debug` alone made v0.4 confusing.
 curl -sf "${auth[@]}" -X POST \
   -H "Content-Type: application/vnd.android.package-archive" \
   --data-binary "@$APK" \
-  "https://uploads.github.com/repos/$OWNER/$REPO_NAME/releases/$REL_ID/assets?name=omniroot-manager-debug.apk" \
+  "https://uploads.github.com/repos/$OWNER/$REPO_NAME/releases/$REL_ID/assets?name=omniroot-manager-$VERSION.apk" \
   >/dev/null || die "asset upload failed"
 
 say "done: https://github.com/$OWNER/$REPO_NAME/releases/tag/$TAG"
