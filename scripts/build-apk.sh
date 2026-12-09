@@ -120,6 +120,28 @@ vectordrawable-animated|$GBASE/androidx/vectordrawable/vectordrawable-animated/1
 interpolator|$GBASE/androidx/interpolator/interpolator/1.0.0/interpolator-1.0.0.aar
 coroutines|$MBASE/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.9.0/kotlinx-coroutines-core-jvm-1.9.0.jar
 coroutines-android|$MBASE/org/jetbrains/kotlinx/kotlinx-coroutines-android/1.9.0/kotlinx-coroutines-android-1.9.0.jar
+collection|$GBASE/androidx/collection/collection-jvm/1.4.0/collection-jvm-1.4.0.jar
+ui-geometry|$GBASE/androidx/compose/ui/ui-geometry-android/1.7.5/ui-geometry-android-1.7.5.aar
+ui-util|$GBASE/androidx/compose/ui/ui-util-android/1.7.5/ui-util-android-1.7.5.aar
+runtime-saveable|$GBASE/androidx/compose/runtime/runtime-saveable-android/1.7.5/runtime-saveable-android-1.7.5.aar
+lifecycle-livedata-core|$GBASE/androidx/lifecycle/lifecycle-livedata-core/2.8.7/lifecycle-livedata-core-2.8.7.aar
+startup-runtime|$GBASE/androidx/startup/startup-runtime/1.1.1/startup-runtime-1.1.1.aar
+cursoradapter|$GBASE/androidx/cursoradapter/cursoradapter/1.0.0/cursoradapter-1.0.0.aar
+core-common|$GBASE/androidx/arch/core/core-common/2.2.0/core-common-2.2.0.jar
+core-runtime|$GBASE/androidx/arch/core/core-runtime/2.2.0/core-runtime-2.2.0.aar
+animation|$GBASE/androidx/compose/animation/animation-android/1.7.5/animation-android-1.7.5.aar
+animation-core|$GBASE/androidx/compose/animation/animation-core-android/1.7.5/animation-core-android-1.7.5.aar
+emoji2|$GBASE/androidx/emoji2/emoji2/1.4.0/emoji2-1.4.0.aar
+emoji2-views-helper|$GBASE/androidx/emoji2/emoji2-views-helper/1.4.0/emoji2-views-helper-1.4.0.aar
+dynamicanimation|$GBASE/androidx/dynamicanimation/dynamicanimation/1.1.0/dynamicanimation-1.1.0.aar
+tracing|$GBASE/androidx/tracing/tracing/1.2.0/tracing-1.2.0.aar
+versionedparcelable|$GBASE/androidx/versionedparcelable/versionedparcelable/1.1.1/versionedparcelable-1.1.1.aar
+poolingcontainer|$GBASE/androidx/customview/customview-poolingcontainer/1.0.0/customview-poolingcontainer-1.0.0.aar
+graphics-path|$GBASE/androidx/graphics/graphics-path/1.0.1/graphics-path-1.0.1.aar
+concurrent-futures|$GBASE/androidx/concurrent/concurrent-futures/1.2.0/concurrent-futures-1.2.0.jar
+lifecycle-livedata|$GBASE/androidx/lifecycle/lifecycle-livedata/2.8.7/lifecycle-livedata-2.8.7.aar
+loader|$GBASE/androidx/loader/loader/1.1.0/loader-1.1.0.aar
+viewpager|$GBASE/androidx/viewpager/viewpager/1.0.0/viewpager-1.0.0.aar
 "
 
 # a truncated AAR still looks non-empty, so verify by unpacking
@@ -211,6 +233,15 @@ while IFS='|' read -r name url; do
   CP="$CP:$CPDIR/$name.jar"
   DEXJARS+=("$CPDIR/$name.jar")
 done <<< "$DEPS"
+
+# The Kotlin standard library MUST be dexed into the APK. kotlinc puts it on
+# the *compile* classpath automatically, so a compile succeeds without it --
+# but at runtime every lambda, `Unit`, `Pair`, `Regex`, `Lazy`, string helper
+# and collection class lives there. Without it the app dies on the first frame
+# with NoClassDefFoundError: kotlin/Unit. It shipped that way once.
+STDLIB="$KC/lib/kotlin-stdlib.jar"
+[ -s "$STDLIB" ] || die "kotlin-stdlib.jar missing from the kotlin distribution"
+DEXJARS+=("$STDLIB")
 
 say "compiling kotlin + compose"
 "$KC/bin/kotlinc" -cp "$CP" -nowarn \

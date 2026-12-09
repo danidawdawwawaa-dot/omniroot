@@ -316,6 +316,33 @@ if [ "${COMPILE:-0}" = "1" ]; then
     else
       bad "LocalState missing from every dex in the apk"
     fi
+    # The Kotlin stdlib must be *defined* in the dex, not merely referenced.
+    # kotlinc adds it to the compile classpath implicitly, so the build passes
+    # without it and the app then crashes on launch with
+    # NoClassDefFoundError: kotlin/Unit. That shipped once.
+    # NOTE: `strings` on the dex is NOT a valid check -- a broken APK still
+    # contains the *reference* to kotlin/Unit (4 of them) with zero class
+    # definitions, so a string match false-passes. Read the class table.
+    if python3 - "$apk" "$HOME/.cache/omniroot-toolchain/build-tools/dexdump" <<'PY'
+import subprocess, sys, zipfile, tempfile, os
+apk, dexdump = sys.argv[1], sys.argv[2]
+want = "Class descriptor  : 'Lkotlin/Unit;'"
+with tempfile.TemporaryDirectory() as td:
+    with zipfile.ZipFile(apk) as z:
+        for name in [n for n in z.namelist() if n.startswith("classes") and n.endswith(".dex")]:
+            p = os.path.join(td, name)
+            with open(p, "wb") as fh:
+                fh.write(z.read(name))
+            out = subprocess.run([dexdump, "-f", p], capture_output=True).stdout
+            if want.encode() in out:
+                sys.exit(0)
+sys.exit(1)
+PY
+    then
+      ok "kotlin stdlib is defined in the apk"
+    else
+      bad "kotlin stdlib not defined in the apk (app would crash on launch)"
+    fi
   else
     bad "apk build"
     tail -15 "$TMP/apk.log" | sed 's/^/       /'
