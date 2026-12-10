@@ -23,21 +23,21 @@
 - A reimplementation of KernelPatch or SUSFS. Those are kernel C with per-KMI
   fragility; `kernel/` specifies the ABI and stops there.
 - Free of upstream maintenance. ADR-005 means inheriting the Zygisk burden, and
-  ADR-003 means keeping three backends building.
+  ADR-010 means keeping three engines building behind one supervisor.
 
 ## To go from here to a phone that boots
 
 1. **Toolchain** (`toolchain/setup.md`): Android NDK r27+, `aarch64-linux-gnu-`
    GCC or clang, `magiskboot` from Magisk v31.1 for unpack/repack validation.
 2. **A sacrificial device + its stock `boot.img`/`init_boot.img`.** Use
-   `patch/omniroot-patch inspect` first; it reports the backend the device will
+   `patch/kernist-patch inspect` first; it reports the backend the device will
    get before anything is flashed.
 3. **Kernel side, per KMI.** For `app_profile`: take the KernelSU v3.3.1 LKM
    source for your KMI and port the `Backend` ABI shim. For `kernelpatch`: take
    KernelPatch and replace SuperKey with the ephemeral-secret handshake (ADR-004).
    For `userspace` on old devices: nothing to build.
 4. **Ramdisk init hook** (`userspace/init-hook.md`): the pre-`zygote` entry point
-   that starts `omnirootd` and does the Zygisk load.
+   that starts `kernistd` and does the Zygisk load.
 5. **Validate the three risky interactions**, in this order:
    module mounting vs existing metamodules (ADR-002 conflict detection),
    Zygisk vs kernel-level SUSFS, KPM vs SELinux bypass on the same device.
@@ -50,13 +50,13 @@ device and NDK are present.
 ## Hard constraints discovered while writing this
 
 - A device can only run **one** of the three upstreams at a time: KernelSU's and
-  APatch's module mounting conflicts with Magisk's magic mount. Omniroot avoids
+  APatch's module mounting conflicts with Magisk's magic mount. Kernist avoids
   this by owning mounting itself (ADR-002) — but it must actively *detect and
   refuse* to co-exist with a leftover upstream install.
 - **Play Integrity** on Android 13+ needs a locked bootloader (hardware-backed).
   No root solution changes that. Nothing here claims otherwise.
 - **Samsung Knox**: KernelSU needs GKI mode; APatch does not support it.
-  Omniroot inherits that: `app_profile` in GKI mode or `userspace`, never
+  Kernist inherits that: `app_profile` in GKI mode or `userspace`, never
   `kernelpatch` on Knox without separate work.
 - APatch's kernel range stops at **6.12**; KernelSU reaches **6.18**. A device on
   6.13–6.18 can only use `app_profile`, never `kernelpatch`. The inspector reports this.

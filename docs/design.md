@@ -1,4 +1,4 @@
-# OMNIROOT — design
+# KERNIST — design
 
 > Working name. A root solution that takes the best of **Magisk**, **KernelSU**
 > and **APatch** and makes them one coherent thing instead of three forks that
@@ -77,7 +77,7 @@ APatch build 11282 (15 Oct 2026).
   per-boot ephemeral secret held in kernel memory, handed to the manager over the
   existing authenticated channel — no user-chosen key, nothing to leak or
   screenshot. (`docs/decisions.md` ADR-004)
-- **Three separate daemons.** Identity is unified: one `omnirootd`, one state dir,
+- **Three separate daemons.** Identity is unified: one `kernistd`, one state dir,
   one grant database. (`ADR-001`)
 - **Metamodule as a prerequisite.** Mounting is built in, so the "install a
   metamodule before modules work" step disappears. (`ADR-002`)
@@ -90,7 +90,7 @@ APatch build 11282 (15 Oct 2026).
    (Kotlin/Compose)     └──────────────┬───────────────┘
                                        │
    ┌───────────────────────────────────▼───────────────────────────────────┐
-   │  omnirootd  (single userspace daemon, replaces magiskd)               │
+   │  kernistd  (single userspace daemon, replaces magiskd)               │
    │   • grant database        • module lifecycle        • image patcher   │
    │   • Zygisk loader         • Metamodule-free mount engine              │
    └───────┬──────────────────────────────────────┬────────────────────────┘
@@ -130,30 +130,36 @@ backend to another does not lose modules or grants.
 
 ## 4. Feature provenance table
 
-| Feature | Backend | Provenance | Notes |
+Columns: **Domain** is the capability domain of ADR-010 (`grants`, `kernel`,
+`mount`); **Engine** is the vendored upstream that implements it. The legacy
+names `app_profile` / `kernelpatch` / `userspace` still appear in the JSON
+contract and are accepted as aliases, but they no longer name an exclusive
+choice — see ADR-008 and ADR-010.
+
+| Feature | Domain | Engine | Notes |
 |---|---|---|---|
-| module ZIP + dir contract | all | Magisk | unchanged, adopted |
-| built-in mount engine | all | Magisk | no metamodule needed |
-| per-app UID/GID/caps/SELinux | `app_profile` | KernelSU | kernel-enforced |
-| LKM (stock kernel kept) | `app_profile` | KernelSU | OTA: install to inactive slot |
-| kernel binary patch, no source | `kernelpatch` | APatch | needs `CONFIG_KALLSYMS=y` |
-| KPM (inline + syscall hooks) | `kernelpatch` (+`app_profile` via KPM bridge) | APatch | kernel-space trust boundary |
-| SELinux bypass (no context edit) | `kernelpatch` | APatch | thread-level root |
-| built-in Zygisk | all | Magisk | nobody else has it |
-| SUSFS | `app_profile` | KSUN / SukiSU-Ultra | kernel-side, see scope |
-| per-app module unmount | all | KernelSU | stronger default than DenyList |
-| kill switch (unroot until reboot) | all | KernelSU | "uninstall temporarily" |
-| install to inactive slot after OTA | `app_profile` | KernelSU | |
-| deny/hide list | all | Magisk DenyList + module hook | |
-| single ephemeral auth | all | **new** | replaces SuperKey (ADR-004) |
+| module ZIP + dir contract | `mount` | Magisk | unchanged, adopted; KernelSU and APatch already read it |
+| built-in mount engine | `mount` | Magisk | no metamodule needed |
+| per-app UID/GID/caps/SELinux | `grants` | KernelSU | kernel-enforced |
+| LKM (stock kernel kept) | `grants` | KernelSU | OTA: install to inactive slot |
+| kernel binary patch, no source | `kernel` | APatch | needs `CONFIG_KALLSYMS=y` |
+| KPM (inline + syscall hooks) | `kernel` (+`grants` via KPM bridge) | APatch | kernel-space trust boundary |
+| SELinux bypass (no context edit) | `kernel` | APatch | thread-level root |
+| built-in Zygisk | `mount` | Magisk | nobody else has it |
+| SUSFS | `grants` | KSUN / SukiSU-Ultra | kernel-side, see scope |
+| per-app module unmount | `mount` | KernelSU | stronger default than DenyList |
+| kill switch (unroot until reboot) | `grants` | KernelSU | "uninstall temporarily" |
+| install to inactive slot after OTA | `grants` | KernelSU | |
+| deny/hide list | all three, unified | Magisk DenyList + KernelSU umount + module hook | one checklist, 6 vectors, 4 profiles (ADR-010) |
+| single ephemeral auth | all | **new** | one HMAC superkey replaces APatch's SuperKey (ADR-004) |
 
 ## 5. Repo layout
 
 ```
-omniroot/
+kernist/
   docs/          design.md (this), decisions.md, scope.md, merging.md
   patch/         Python: image patcher + backend detection (runs on PC, no device)
-  userspace/     omnirootd: grants, modules, mount engine (Python reference impl)
+  userspace/     kernistd: grants, modules, mount engine (Python reference impl)
   manager/       Kotlin/Compose manager skeleton (app profile + module UI)
   kernel/        KPM/SUSFS slot: headers, contract, build notes (not compiled)
   modules/       module template + converter
@@ -165,9 +171,9 @@ omniroot/
 
 | Runs here, now | Needs a device / NDK |
 |---|---|
-| `patch/omniroot-patch` — inspect + patch a real `boot.img`, detect backend | flashing it |
-| `userspace/omnirootd` — grant DB, module install/enable/remove, mount plan | mounting on a real Android |
-| `modules/` template + converter (Magisk/KSU/APatch → omniroot) | installing on device |
+| `patch/kernist-patch` — inspect + patch a real `boot.img`, detect backend | flashing it |
+| `userspace/kernistd` — grant DB, module install/enable/remove, mount plan | mounting on a real Android |
+| `modules/` template + converter (Magisk/KSU/APatch → kernist) | installing on device |
 | `scripts/test.sh` — end-to-end on a synthetic boot image | on-device integration |
 | `manager/` Kotlin skeleton | requires Gradle+NDK build |
 | `kernel/` KPM contract + SUSFS integration notes | requires kernel tree |
