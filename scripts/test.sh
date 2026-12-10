@@ -738,6 +738,12 @@ check "LICENSE present" "[ -s '$ROOT/LICENSE' ]"
 check "LICENSE is GPL-3" "rg -q 'GNU GENERAL PUBLIC LICENSE' '$ROOT/LICENSE'"
 check "CONTRIBUTING present" "[ -s '$ROOT/CONTRIBUTING.md' ]"
 check "gitignore excludes apk" "rg -q '^\\*.apk' '$ROOT/.gitignore'"
+# The rename moved every other path from omniroot to kernist; the token file
+# was left behind and publishing failed with "no GitHub token" while a valid
+# token sat at the old path. The script must look where it says it looks.
+check "publish reads the token path it documents" \
+  "rg -q 'config/kernist/github-token' '$ROOT/scripts/publish.sh'"
+
 check "no compiled python is tracked" \
   "[ -z \"\$(git -C '$ROOT' ls-files | rg '__pycache__|[.]pyc\$')\" ]"
 check "gitignore excludes python bytecode" \
