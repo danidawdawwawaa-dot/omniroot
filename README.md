@@ -4,21 +4,22 @@ A root solution that merges the best of **Magisk**, **KernelSU** and **APatch**
 into one coherent project, instead of three forks that fight over `/data/adb`.
 
 **Status: design + working userspace tooling + full module ecosystem + a real,
-signed manager APK.** No flashable boot image yet — that is the kernel work, and
-[`docs/scope.md`](docs/scope.md) says plainly how far off it is.
+signed manager APK that patches boot images on the phone.** No flashable boot
+image yet — that is the kernel work, and [`docs/scope.md`](docs/scope.md) says
+plainly how far off it is.
 
 ```
 $ ./scripts/test.sh
-passed 75, failed 0
+passed 108, failed 0
 
 $ COMPILE=1 ./scripts/test.sh        # + real compile, + real APK build
-passed 79, failed 0
+passed 122, failed 0
 ```
 
 ## Get the app
 
 ```bash
-./scripts/build-apk.sh          # -> dist/kernist-manager-debug.apk (6.8 MB)
+./scripts/build-apk.sh          # -> dist/kernist-manager-debug.apk (8.9 MB)
 ```
 
 No Android SDK, no Gradle and no device needed — the script downloads a JRE-sized
@@ -30,8 +31,14 @@ adb install dist/kernist-manager-debug.apk
 ```
 
 It is signed with a **self-signed debug key** — fine for sideloading and testing,
-not for a release. The app opens and says "daemon not reachable" when `kernistd`
-is not installed; it does not crash.
+not for a release. The key lives in `~/.config/kernist/` and is never regenerated
+silently, because a new key makes every installed copy refuse the update
+(`INSTALL_FAILED_UPDATE_INCOMPATIBLE`).
+
+On a stock unrooted phone the app opens and does three things for real: it
+patches a boot image you pick with the system file picker, it signs and verifies
+superkey requests, and it plans hiding. Everything that needs root says so:
+`daemon not installed`, `present, not enforced`.
 
 ## The idea in one paragraph
 
@@ -41,10 +48,13 @@ problem each one solved**. So: one manager app, all three of their daemons
 running **at once**, and their real code vendored under `vendor/` rather than
 reimplemented ([ADR-009](docs/decisions.md)).
 
-The integration point is a small supervisor (`userspace/kernistd/supervisor.py`):
-it starts `apd`, then `ksud`, then `magiskd`, and composes what they report. It
-never claims a layer is enforced unless that layer's daemon is actually running —
-"installed" and "running" are kept as separate facts on purpose.
+The integration point is one supervisor (`userspace/kernistd/`) that owns three
+**capability domains** — `grants` (KernelSU), `kernel` (APatch), `mount`
+(Magisk) — and treats the upstreams as *engines* behind that boundary rather than
+three peer daemons to co-ordinate ([ADR-010](docs/decisions.md)). That is what
+collapses three deny-lists into one hiding checklist and three authorisation
+paths into one superkey. It never claims a domain is enforced unless it actually
+can be on that device: "installed" and "running" stay separate facts.
 
 Magisk, KernelSU and APatch are not three answers to one question. They are three
 different answers:
@@ -53,7 +63,7 @@ different answers:
 |---|---|---|
 | `grants` | How the kernel knows an app is allowed — per-app uid/gid/capabilities/SELinux at the syscall boundary | **KernelSU** |
 | `kernel` | How to load kernel code on a locked-down GKI kernel — KPM modules, kernel binary patching | **APatch** |
-| `mount` | How to replace files under `/system` without touching it — overlayfs/bind mounts | **kernist** (was Magisk's job) |
+| `mount` | How to replace files under `/system` without touching it — overlayfs/bind mounts | **Magisk** |
 
 A device runs every layer it can support. The result is reported as a **mode**:
 
@@ -64,9 +74,10 @@ A device runs every layer it can support. The result is reported as a **mode**:
 | `single` | one layer |
 | `none` | no layers |
 
-There is no "pick one" and no fallback. `userspace` is not a degraded
-`app_profile` — it is the filesystem layer, which the other two both still need.
-See [ADR-008](docs/decisions.md).
+There is no "pick one" and no fallback. The old `userspace` name is not a
+degraded `app_profile` — it is the filesystem layer, which the other two both
+still need. The legacy names still work in the JSON contract as aliases; they no
+longer mean "choose one". See [ADR-008 and ADR-010](docs/decisions.md).
 
 ## The manager app
 
@@ -75,10 +86,13 @@ the three upstreams, adaptive vector launcher icon (no binary assets).
 
 | Screen | What it does |
 |---|---|
-| **Status** | Every merged layer and who provides it, what the merge unlocks, bootloop guard state, live mount plan |
+| **Status** | Every merged domain and which engine provides it, what the merge unlocks, bootloop guard state, live mount plan |
 | **Modules** | Installed modules with enable/disable, mount points, script counts |
 | **Store** | Browse module repositories, search, install, per-module update, update-all |
 | **Apps** | Root grants with uid, SELinux context, capabilities, revoke |
+| **Boot image** | Import a `boot.img`, inspect header v0–v4, see the plan, patch to a new file, verify. Never overwrites the input |
+| **Hiding** | One checklist over 6 vectors, 4 profiles, denylist add/allow, and an honest "not enforcing" when there are no targets |
+| **Superkey** | Sign a body, verify it, watch a changed body get rejected, rotate the per-boot key |
 | **Activity** | Audit trail of every state change, filterable, newest first |
 | **Settings** | Enable/disable individual layers, manage repositories, migrate from Magisk/KernelSU/APatch |
 | **Credits** | Provenance and licence split, per feature |
@@ -119,6 +133,11 @@ Full Magisk-compatible lifecycle, not a stub:
 ./patch/kernist-patch.py patch   boot.img -o patched.img
 ./patch/kernist-patch.py verify  patched.img
 
+# the same superkey / hiding / ecosystem engine the app uses
+./userspace/kernistd/kernistd.py --root /tmp/st superkey sign --body b
+./userspace/kernistd/kernistd.py --root /tmp/st hide profile strict
+./userspace/kernistd/kernistd.py --root /tmp/st ecosystem
+
 # module ecosystem
 ./userspace/kernistd/kernistd.py --root /tmp/st init
 ./userspace/kernistd/kernistd.py --root /tmp/st repo add alt \
@@ -140,7 +159,8 @@ docs/      design.md · decisions.md (ADRs) · scope.md · merging.md
 patch/     boot image inspector/patcher + layer detection (runs on a PC)
 userspace/ kernistd reference daemon + store.py + supervisor.py (the merge)
 kernel/    ABI contract (kernist.h) + per-layer build notes
-manager/   Kotlin/Compose app: drawer + bottom nav, 7 screens, adaptive icon
+manager/   Kotlin/Compose app: drawer + bottom nav, 10 screens, adaptive icon,
+           boot-image engine (BootImage.kt) + superkey/hiding engine (Secure.kt)
 dist/      build output (gitignored) - the signed debug APK lives here
 modules/   converter from Magisk/KernelSU/APatch modules
 vendor/    Magisk + KernelSU + APatch source, byte-exact at pinned commits

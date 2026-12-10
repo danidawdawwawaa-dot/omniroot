@@ -697,6 +697,41 @@ check "no ViewKt from the wrong savedstate in the apk" \
   "apk='${apk:-$ROOT/dist/kernist-manager-debug.apk}'; \
    [ ! -f \"\$apk\" ] || ! unzip -p \"\$apk\" 'classes*.dex' 2>/dev/null | rg -q 'androidx/savedstate/ViewKt'"
 
+echo "== README claims are executable =="
+# A README rots silently: this one quoted test counts from three releases ago, a
+# 6.8 MB APK, and three peer daemons after ADR-010 replaced them. The count claim
+# is checked at the end of this file, against this run's own numbers -- checking
+# it here would mean running the suite inside the suite.
+cat > "$TMP/readme.sh" <<'RME'
+#!/bin/bash
+set -uo pipefail
+ROOT="$1"; W="$2"
+fail() { echo "  $*" >&2; exit 1; }
+R="$ROOT/README.md"
+K="$ROOT/userspace/kernistd/kernistd.py"
+
+# Every CLI command the README shows must actually run.
+S="$W/kstate"
+python3 "$K" --root "$S" superkey sign --body b >/dev/null || fail "superkey sign"
+python3 "$K" --root "$S" hide profile strict >/dev/null || fail "hide profile"
+python3 "$K" --root "$S" ecosystem >/dev/null || fail "ecosystem"
+python3 "$K" --root "$W/ks2" hide status >/dev/null || fail "hide status"
+
+# The layer table must name the engines ADR-010 assigns, not the old providers.
+grep -q '| `grants` |.*KernelSU' "$R" || fail "grants row lost KernelSU"
+grep -q '| `kernel` |.*APatch'   "$R" || fail "kernel row lost APatch"
+grep -q '| `mount` |.*Magisk'    "$R" || fail "mount row lost Magisk"
+
+# It must not still present three peer daemons as the design.
+if grep -qi 'starts `apd`, then `ksud`, then `magiskd`' "$R"; then
+  fail "README still describes three peer daemons"
+fi
+grep -q 'ADR-010' "$R" || fail "README does not mention ADR-010"
+echo "README_OK"
+RME
+chmod +x "$TMP/readme.sh"
+check "README facts match the code" "bash '$TMP/readme.sh' '$ROOT' '$TMP' | rg -qx 'README_OK'"
+
 echo "== documents agree with the code they describe =="
 # ADR-008/009 described three peer daemons; ADR-010 replaced that with one
 # supervisor owning three domains. Prose that still promises peer daemons is
@@ -791,6 +826,20 @@ check "gradle has no icons-core" "! rg -q 'material-icons-core' '$ROOT/manager/a
 check "icons are hand-built vectors" "rg -q 'addPathNodes' '$ROOT/manager/app/src/main/java/dev/kernist/manager/ui/OmniIcons.kt'"
 check "manifest receiver resolves" "rg -q 'class BootReceiver' '$ROOT/manager/app/src/main/java/dev/kernist/manager/BootReceiver.kt'"
 check "every kotlin file declares a package" "! rg --files-without-match '^package ' '$ROOT/manager/app/src/main/java' -g '*.kt'"
+
+# The README quotes two counts: this one and the COMPILE=1 one. Check the one
+# that applies to how we are being run, using the counters we already have --
+# a nested run to verify a number about running would be absurd.
+_rn=$(grep -oE 'passed [0-9]+, failed 0' "$ROOT/README.md" \
+        | { if [ "${COMPILE:-0}" = "1" ]; then tail -1; else head -1; fi; } \
+        | sed -n 's/^passed \([0-9]*\),.*/\1/p')
+_label=$([ "${COMPILE:-0}" = "1" ] && echo "COMPILE=1" || echo "plain")
+if [ -n "$_rn" ]; then
+  # +1 because this check is itself one of the checks the total counts.
+  eq "README quotes the right count for a $_label run" "$((pass + 1))" "$_rn"
+else
+  bad "README quotes no test count"
+fi
 
 echo
 echo "----------------------------------------"
