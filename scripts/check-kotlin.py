@@ -258,7 +258,7 @@ def main():
             problems.append("AndroidManifest.xml does not parse: %s" % e)
 
         if doc is not None:
-            pkg = "dev.omniroot.manager"
+            pkg = "dev.kernist.manager"
             ns = "http://schemas.android.com/apk/res/android"
             for tag in ("activity", "service", "receiver", "provider"):
                 for node in doc.getElementsByTagName(tag):

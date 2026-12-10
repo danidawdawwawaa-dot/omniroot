@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# test.sh - end-to-end checks for omniroot without an Android device.
+# test.sh - end-to-end checks for kernist without an Android device.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 ROOT="$PWD"
 export ROOT   # python heredocs below read it via os.environ
-TMP="${TMPDIR:-/tmp}/omniroot-test.$$"
+TMP="${TMPDIR:-/tmp}/kernist-test.$$"
 mkdir -p "$TMP"
 trap 'rm -rf "$TMP"' EXIT
 
@@ -14,7 +14,7 @@ bad()  { printf '  FAIL %s\n' "$1"; fail=$((fail+1)); }
 check(){ if eval "$2" >/dev/null 2>&1; then ok "$1"; else bad "$1"; fi; }
 eq()   { if [ "$2" = "$3" ]; then ok "$1 ($2)"; else bad "$1: got '$2' want '$3'"; fi; }
 
-P="python3 $ROOT/patch/omniroot-patch.py"
+P="python3 $ROOT/patch/kernist-patch.py"
 M="python3 $ROOT/scripts/mkboot_test.py"
 
 echo "== build synthetic images =="
@@ -72,7 +72,7 @@ check "v3 patched kernel payload unchanged" \
   "python3 -c \"
 import sys; sys.path.insert(0,'$ROOT/patch')
 import importlib.util as u
-spec=u.spec_from_file_location('op','$ROOT/patch/omniroot-patch.py'); m=u.module_from_spec(spec); spec.loader.exec_module(m)
+spec=u.spec_from_file_location('op','$ROOT/patch/kernist-patch.py'); m=u.module_from_spec(spec); spec.loader.exec_module(m)
 a=m.load('$TMP/v3.img'); b=m.load('$TMP/v3.out')
 assert a.kernel()==b.kernel(), 'kernel changed'
 assert a.kernel_size==b.kernel_size
@@ -82,10 +82,10 @@ echo "== ramdisk entries =="
 check "hook script present after patch" \
   "python3 -c \"
 import importlib.util as u
-spec=u.spec_from_file_location('op','$ROOT/patch/omniroot-patch.py'); m=u.module_from_spec(spec); spec.loader.exec_module(m)
+spec=u.spec_from_file_location('op','$ROOT/patch/kernist-patch.py'); m=u.module_from_spec(spec); spec.loader.exec_module(m)
 img=m.load('$TMP/v3.out')
 names={n for n,_m,_d,_o,_t in m.cpio_iter(m.decompress(img.ramdisk(), img._ramdisk_comp()))}
-assert 'sbin/omnihook.sh' in names and 'omniroot/backend' in names, names
+assert 'sbin/omnihook.sh' in names and 'kernist/backend' in names, names
 assert 'init' in names
 \""
 
@@ -94,32 +94,32 @@ check "rejects random bytes" "! $P inspect /etc/hostname"
 check "rejects vendor_boot"  "printf 'VNDRBOOT' > '$TMP/vb.img'; ! $P inspect '$TMP/vb.img'"
 
 echo "== module ecosystem =="
-if [ -f "$ROOT/userspace/omnirootd/store.py" ]; then
-  check "store self-test" "python3 $ROOT/userspace/omnirootd/store.py"
+if [ -f "$ROOT/userspace/kernistd/store.py" ]; then
+  check "store self-test" "python3 $ROOT/userspace/kernistd/store.py"
 fi
-if [ -f "$ROOT/userspace/omnirootd/omnirootd.py" ]; then
-  check "daemon self-test" "python3 $ROOT/userspace/omnirootd/omnirootd.py selftest"
+if [ -f "$ROOT/userspace/kernistd/kernistd.py" ]; then
+  check "daemon self-test" "python3 $ROOT/userspace/kernistd/kernistd.py selftest"
 fi
 
 echo "== daemon cli surface =="
 S="$TMP/cli"
-python3 "$ROOT/userspace/omnirootd/omnirootd.py" --root "$S" init >/dev/null 2>&1 \
+python3 "$ROOT/userspace/kernistd/kernistd.py" --root "$S" init >/dev/null 2>&1 \
   && ok "cli init" || bad "cli init"
-check "cli health" "python3 $ROOT/userspace/omnirootd/omnirootd.py --root '$S' health"
-check "cli caps"   "python3 $ROOT/userspace/omnirootd/omnirootd.py --root '$S' caps"
-check "cli repo add" "python3 $ROOT/userspace/omnirootd/omnirootd.py --root '$S' repo add t --url file:///dev/null"
-check "cli boot status" "python3 $ROOT/userspace/omnirootd/omnirootd.py --root '$S' boot status"
-check "cli boot good"   "python3 $ROOT/userspace/omnirootd/omnirootd.py --root '$S' boot good"
+check "cli health" "python3 $ROOT/userspace/kernistd/kernistd.py --root '$S' health"
+check "cli caps"   "python3 $ROOT/userspace/kernistd/kernistd.py --root '$S' caps"
+check "cli repo add" "python3 $ROOT/userspace/kernistd/kernistd.py --root '$S' repo add t --url file:///dev/null"
+check "cli boot status" "python3 $ROOT/userspace/kernistd/kernistd.py --root '$S' boot status"
+check "cli boot good"   "python3 $ROOT/userspace/kernistd/kernistd.py --root '$S' boot good"
 
 echo "== refusals exit non-zero =="
 printf 'not a zip' > "$TMP/bad.zip"
-if python3 "$ROOT/userspace/omnirootd/omnirootd.py" --root "$S" store install \
+if python3 "$ROOT/userspace/kernistd/kernistd.py" --root "$S" store install \
      "file://$TMP/bad.zip" >/dev/null 2>&1; then
   bad "bad zip rejected"
 else
   ok "bad zip rejected (exit != 0)"
 fi
-if python3 "$ROOT/userspace/omnirootd/omnirootd.py" --root "$S" store install \
+if python3 "$ROOT/userspace/kernistd/kernistd.py" --root "$S" store install \
      "file://$TMP/bad.zip" --sha256 "$(printf '0%.0s' {1..64})" >/dev/null 2>&1; then
   bad "bad checksum rejected"
 else
@@ -133,7 +133,7 @@ tmp = sys.argv[1]
 root = os.path.join(tmp, "lifecycle")
 mods = os.path.join(tmp, "mods")
 os.makedirs(mods, exist_ok=True)
-D = os.path.join(os.environ["ROOT"], "userspace/omnirootd/omnirootd.py")
+D = os.path.join(os.environ["ROOT"], "userspace/kernistd/kernistd.py")
 
 def run(*args, expect=0):
     p = subprocess.run([sys.executable, D, "--root", root, *args],
@@ -224,9 +224,48 @@ if [ -f "$ROOT/modules/convert.py" ]; then
 fi
 
 echo "== merged supervisor (the three vendored daemons, ADR-009) =="
-check "supervisor self-test" "python3 $ROOT/userspace/omnirootd/supervisor.py"
-check "backends self-test" "python3 $ROOT/userspace/omnirootd/backends.py"
-# vendored upstream must be real code at a pinned commit, not a stub
+check "supervisor self-test" "python3 $ROOT/userspace/kernistd/supervisor.py"
+check "backends self-test" "python3 $ROOT/userspace/kernistd/backends.py"
+check "engines self-test (superkey, hiding, ecosystem)" \
+  "python3 $ROOT/userspace/kernistd/engines.py"
+
+echo "== one layer, three engines (ADR-010) =="
+# Exercise the superkey, hiding and ecosystem through a real script, not a
+# one-liner: multi-line shell inside `check` loses its quoting.
+_K="$TMP/kstate"
+cat > "$TMP/engines.sh" <<'ENG'
+#!/bin/bash
+set -uo pipefail
+ROOT="$1"; K="$2"
+D() { python3 "$ROOT/userspace/kernistd/kernistd.py" --root "$K" "$@"; }
+fail() { echo "  at: $*" >&2; exit 1; }
+sig() { D superkey sign --body "$1" | python3 -c 'import json,sys;print(json.load(sys.stdin)["signature"])'; }
+valid() { D superkey verify --body "$1" --signature "$2" | python3 -c 'import json,sys;print(json.load(sys.stdin)["valid"])'; }
+
+S=$(sig b) || fail "sign"
+[ "$(valid b "$S")" = "True" ]      || fail "sign/verify roundtrip"
+[ "$(valid evil "$S")" = "False" ]   || fail "different body must not verify"
+D superkey rotate >/dev/null || fail "rotate"
+[ "$(valid b "$S")" = "False" ]      || fail "old signature survived rotation"
+[ "$(stat -c %a "$K/superkey")" = "600" ] || fail "superkey mode"
+D superkey info | grep -qE 'hms-|[0-9a-f]{32}' && fail "info leaked the key"
+
+D hide profile bogus 2>/dev/null && fail "bogus profile accepted"
+D hide status | python3 -c 'import json,sys;d=json.load(sys.stdin);sys.exit(0 if not d["plan"]["enforcing"] else 1)' \
+  || fail "enforcing with an empty denylist"
+D hide deny com.example.game >/dev/null || fail "deny"
+D hide status | python3 -c 'import json,sys;d=json.load(sys.stdin);sys.exit(0 if d["plan"]["enforcing"] else 1)' \
+  || fail "not enforcing after deny"
+D hide allow com.example.game >/dev/null || fail "allow"
+D hide status | python3 -c 'import json,sys;d=json.load(sys.stdin);sys.exit(0 if not d["plan"]["enforcing"] else 1)' \
+  || fail "still enforcing after allow"
+D ecosystem | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["required"]==["module.prop"];assert set(d["compat"].values())=={"native"}' \
+  || fail "ecosystem contract"
+exit 0
+ENG
+chmod +x "$TMP/engines.sh"
+check "superkey + hiding + ecosystem behave" "bash '$TMP/engines.sh' '$ROOT' '$_K'"
+
 check "vendored magisk present" "[ -f '$ROOT/vendor/magisk/LICENSE' ]"
 check "vendored kernelsu present" "[ -f '$ROOT/vendor/kernelsu/LICENSE' ]"
 check "vendored apatch present" "[ -f '$ROOT/vendor/apatch/LICENSE' ]"
@@ -248,14 +287,59 @@ check "patches are documented" "[ -f '$ROOT/vendor/PATCHES.md' ]"
 SV="$TMP/sv"
 "$P" --root "$SV" init >/dev/null 2>&1 || true
 check "daemons command reports observed reality" \
-  "python3 '$ROOT/userspace/omnirootd/omnirootd.py' --root '$SV' daemons"
+  "python3 '$ROOT/userspace/kernistd/kernistd.py' --root '$SV' daemons"
 # A stock tree must never claim an enforced grants/kernel layer.
 check "stock tree enforces nothing" \
-  "python3 '$ROOT/userspace/omnirootd/omnirootd.py' --root '$SV' backends \
+  "python3 '$ROOT/userspace/kernistd/kernistd.py' --root '$SV' backends \
    | python3 -c 'import sys,json;d=json.load(sys.stdin);sys.exit(0 if d[\"mode\"]==\"single\" and not any(v[\"enforced\"] for v in d[\"layers\"].values()) else 1)'"
 check "start dry-run is honest" \
-  "python3 '$ROOT/userspace/omnirootd/omnirootd.py' --root '$SV' start all --dry-run \
+  "python3 '$ROOT/userspace/kernistd/kernistd.py' --root '$SV' start all --dry-run \
    | python3 -c 'import sys,json;d=json.load(sys.stdin);sys.exit(0 if all(not r[\"started\"] for r in d[\"started\"]) else 1)'"
+
+echo "== boot image engine: python and kotlin agree =="
+# The app patches boot images in Kotlin; the CLI patches them in Python. If those
+# two disagree, one of them is producing an image that will not boot, and nothing
+# else in the suite would notice.
+_BV="$TMP/bootparity"; mkdir -p "$_BV"
+TC="${KERNIST_TC:-$HOME/.cache/kernist-toolchain}"
+if [ "${COMPILE:-0}" = "1" ] && [ -x "$TC/kotlinc/bin/kotlinc" ]; then
+  cat > "$_BV/Parity.kt" <<'KT'
+import dev.kernist.manager.core.BootImage
+import java.io.File
+
+fun main(a: Array<String>) {
+    val img = BootImage.parse(File(a[0]))
+    val layers = linkedMapOf<String, Any>(
+        "mount" to mapOf("provider" to "kernist", "enforced" to true),
+    )
+    val out = BootImage.patch(img, a[2], layers)
+    File(a[1]).writeBytes(out)
+}
+KT
+  "$TC/kotlinc/bin/kotlinc" \
+    "$ROOT/manager/app/src/main/java/dev/kernist/manager/core/BootImage.kt" \
+    "$_BV/Parity.kt" -classpath "$TC/android-35/android.jar" \
+    -include-runtime -d "$_BV/parity.jar" >/dev/null 2>&1
+  check "boot parity harness builds" "[ -f '$_BV/parity.jar' ]"
+  for hv in 0 3; do
+    python3 "$ROOT/scripts/mkboot_test.py" --out "$_BV/in$hv.img" --header-version $hv >/dev/null 2>&1
+    # Same label on both sides: the backend string is recorded into the ramdisk as
+    # `kernist/backend`, so different labels would legitimately differ.
+    java -jar "$_BV/parity.jar" "$_BV/in$hv.img" "$_BV/kt$hv.img" userspace >/dev/null 2>&1
+    LAYERS='{"mount":{"provider":"kernist","enforced":true}}'
+    python3 "$ROOT/patch/kernist-patch.py" patch "$_BV/in$hv.img" -o "$_BV/py$hv.img" \
+      --layers "$LAYERS" --backend userspace >/dev/null 2>&1
+    check "v$hv: kotlin output passes the python verifier" \
+      "python3 '$ROOT/patch/kernist-patch.py' verify '$_BV/kt$hv.img' >/dev/null 2>&1"
+    # The real question is whether the two engines produce the *same bytes*. They
+    # both write a level-9, mtime-0 gzip member, so identical input must give an
+    # identical image; a difference means one of them is not reproducible.
+    check "v$hv: kotlin and python patch to identical bytes" \
+      "cmp -s '$_BV/kt$hv.img' '$_BV/py$hv.img'"
+  done
+else
+  echo "  skip boot parity (set COMPILE=1 and keep the toolchain)"
+fi
 
 echo "== manager app (structural) =="
 check "kotlin structural check" "python3 $ROOT/scripts/check-kotlin.py"
@@ -278,7 +362,7 @@ echo "== packaging =="
 if [ "${COMPILE:-0}" = "1" ]; then
   if bash "$ROOT/scripts/build-apk.sh" >"$TMP/apk.log" 2>&1; then
     ok "apk builds ($(rg -o 'APK: .*\(([0-9.]+M)\)' "$TMP/apk.log" | tail -1 | sed 's/.*(//;s/)//'))"
-    apk="$ROOT/dist/omniroot-manager-debug.apk"
+    apk="$ROOT/dist/kernist-manager-debug.apk"
     check "apk signature verifies" \
       "unzip -l '$apk' >/dev/null && [ -s '$apk' ]"
     # a debug APK that is suspiciously small means a dep silently vanished
@@ -290,7 +374,7 @@ if [ "${COMPILE:-0}" = "1" ]; then
     fi
     # The shipped APK must agree with build.gradle.kts. It once said 0.1 while
     # gradle said otherwise, so a release was published with the wrong version.
-    AAPT2=$(ls "$HOME"/.cache/omniroot-toolchain/build-tools/*/aapt2 2>/dev/null | head -1)
+    AAPT2=$(ls "$HOME"/.cache/kernist-toolchain/build-tools/*/aapt2 2>/dev/null | head -1)
     if [ -n "$AAPT2" ]; then
       GV=$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' \
         "$ROOT/manager/app/build.gradle.kts" | head -1)
@@ -323,7 +407,7 @@ if [ "${COMPILE:-0}" = "1" ]; then
     # NOTE: `strings` on the dex is NOT a valid check -- a broken APK still
     # contains the *reference* to kotlin/Unit (4 of them) with zero class
     # definitions, so a string match false-passes. Read the class table.
-    if python3 - "$apk" "$HOME/.cache/omniroot-toolchain/build-tools/dexdump" <<'PY'
+    if python3 - "$apk" "$HOME/.cache/kernist-toolchain/build-tools/dexdump" <<'PY'
 import subprocess, sys, zipfile, tempfile, os
 apk, dexdump = sys.argv[1], sys.argv[2]
 want = "Class descriptor  : 'Lkotlin/Unit;'"
@@ -434,7 +518,7 @@ need = ["Landroidx/core/R$id;", "Landroidx/core/R$string;",
         "Landroidx/appcompat/R$styleable;",
         "Landroidx/customview/poolingcontainer/R$id;",
         "Landroidx/compose/ui/R$id;", "Landroidx/compose/material3/R$string;",
-        "Ldev/omniroot/manager/R$id;"]
+        "Ldev/kernist/manager/R$id;"]
 blob = b""
 with zipfile.ZipFile(sys.argv[1]) as z:
     for n in [x for x in z.namelist() if x.startswith("classes") and x.endswith(".dex")]:
@@ -456,11 +540,161 @@ else
   echo "  skip apk build (set COMPILE=1 to run it)"
 fi
 
+echo "== recorded layers match the reported stack =="
+# A patched image records the layer stack it was built for. If that record is
+# optimistic -- `enforced: true` for a layer the app itself reports as not
+# enforced -- then the image and the Status screen disagree and the ramdisk lies
+# about the device it was built for. The app used to hardcode `true` here.
+cat > "$TMP/layers.sh" <<'LAYERS'
+#!/bin/bash
+set -uo pipefail
+ROOT="$1"; W="$2"
+KS="$ROOT/manager/app/src/main/java/dev/kernist/manager/core/LocalState.kt"
+# The function under test must derive the record from compose(), not invent it.
+awk '/fun bootImagePatch/,/^    }/' "$KS" > "$W/fn.kt"
+grep -q 'described.optJSONObject(name)' "$W/fn.kt" \
+  || { echo "bootImagePatch does not read compose()'s layer entries"; exit 1; }
+grep -q 'optBoolean("enforced")' "$W/fn.kt" \
+  || { echo "bootImagePatch does not carry enforced through"; exit 1; }
+if grep -qE '"enforced" to true' "$W/fn.kt"; then
+  echo "bootImagePatch still hardcodes enforced=true"; exit 1
+fi
+echo "LAYER_RECORD_OK"
+LAYERS
+chmod +x "$TMP/layers.sh"
+check "patched images record compose()'s enforced flags, not a hardcoded true" \
+  "bash '$TMP/layers.sh' '$ROOT' '$TMP' | rg -qx 'LAYER_RECORD_OK'"
+
+echo "== dependency cache honesty =="
+# AARs are cached by artifact name, so bumping a version leaves the old file in
+# place. The build then compiles against the *old* classes while the manifest
+# says the *new* URL -- which shipped an APK containing savedstate 1.3.0's
+# ViewKt while savedstate.jar claimed 1.2.1, and crashed on first frame.
+# Fetching must therefore verify the archive's own version, not trust a stamp.
+cache_test="$TMP/cachecheck"
+mkdir -p "$cache_test"
+cat > "$cache_test/run.sh" <<'CACHE'
+#!/bin/bash
+set -uo pipefail
+ROOT="$1"; WORK="$2"
+# build-apk.sh returns immediately when this is set, after defining the cache
+# helpers. Sourcing it is exact; extracting functions with sed is not.
+KERNIST_HELPERS_ONLY=1
+export KERNIST_HELPERS_ONLY
+CACHE="$WORK/cache"; mkdir -p "$CACHE/libs" "$CACHE/cp"
+export KERNIST_TC="$CACHE"
+# shellcheck disable=SC1090
+source "$ROOT/scripts/build-apk.sh" || { echo "could not source build-apk.sh"; exit 1; }
+command -v jar_version >/dev/null || { echo "jar_version not defined"; exit 1; }
+
+# A fake AAR whose classes.jar declares version 1.3.0, exactly where AndroidX
+# puts it.
+mkdir -p "$WORK/fake/META-INF"
+printf '1.3.0' > "$WORK/fake/META-INF/androidx.savedstate_savedstate.version"
+(cd "$WORK/fake" && jar cf "$WORK/classes.jar" META-INF)
+mkdir -p "$WORK/outer" && cp "$WORK/classes.jar" "$WORK/outer/classes.jar"
+(cd "$WORK/outer" && jar cf "$WORK/savedstate.aar" classes.jar)
+
+got=$(jar_version "$WORK/savedstate.aar")
+[ "$got" = "1.3.0" ] || { echo "jar_version read '$got', expected 1.3.0"; exit 1; }
+
+# core-runtime ships a gradle message instead of a version; it must come back
+# verbatim here so the caller can filter it, and must NOT equal a version.
+mkdir -p "$WORK/bad/META-INF"
+printf "task ':arch:core:core-runtime:writeVersionFile' property 'version'" \
+  > "$WORK/bad/META-INF/androidx.arch_core_core-runtime.version"
+(cd "$WORK/bad" && jar cf "$WORK/bc.jar" META-INF)
+mkdir -p "$WORK/outer2" && cp "$WORK/bc.jar" "$WORK/outer2/classes.jar"
+(cd "$WORK/outer2" && jar cf "$WORK/bad.aar" classes.jar)
+bad=$(jar_version "$WORK/bad.aar")
+case "$bad" in *[!0-9.]*) : ;; *) echo "non-version not reported: '$bad'"; exit 1 ;; esac
+echo "READS_VERSION_OK"
+exit 0
+CACHE
+chmod +x "$cache_test/run.sh"
+check "aar version is read from inside classes.jar" \
+  "bash '$cache_test/run.sh' '$ROOT' '$cache_test' | rg -q '^READS_VERSION_OK$'"
+check "the shipped savedstate is the pinned 1.2.1" \
+  "unzip -p \$HOME/.cache/kernist-toolchain/cp/savedstate.jar 'META-INF/androidx.savedstate_savedstate.version' 2>/dev/null | rg -qx '1.2.1' || [ ! -f \$HOME/.cache/kernist-toolchain/cp/savedstate.jar ]"
+# The signing key lives outside the cache on purpose: the cache is disposable,
+# and a rebuilt key makes every installed copy refuse to update.
+cat > "$cache_test/signing.sh" <<'SIGN'
+#!/bin/bash
+set -uo pipefail
+ROOT="$1"
+# The signing key must not live under the toolchain cache: that directory is
+# disposable, and regenerating the key makes every installed copy reject the
+# update with INSTALL_FAILED_UPDATE_INCOMPATIBLE.
+if grep -qE 'KS=.*[$]CACHE/debug[.]keystore' "$ROOT/scripts/build-apk.sh"; then
+  echo "signing key is still inside \$CACHE"
+  exit 1
+fi
+grep -q 'HOME/.config/kernist/debug.keystore' "$ROOT/scripts/build-apk.sh" \
+  || { echo "no stable signing-key path"; exit 1; }
+KS="$HOME/.config/kernist/debug.keystore"
+if [ -f "$KS" ]; then
+  [ "$(stat -c %a "$KS")" = 600 ] || { echo "keystore mode $(stat -c %a "$KS")"; exit 1; }
+fi
+DIR="$(dirname "$KS")"
+if [ -d "$DIR" ]; then
+  [ "$(stat -c %a "$DIR")" = 700 ] || { echo "keystore dir mode $(stat -c %a "$DIR")"; exit 1; }
+fi
+echo "SIGNING_KEY_OK"
+SIGN
+chmod +x "$cache_test/signing.sh"
+check "signing key is stable, private and outside the cache" \
+  "bash '$cache_test/signing.sh' '$ROOT' | rg -qx 'SIGNING_KEY_OK'"
+
+check "no ViewKt from the wrong savedstate in the apk" \
+  "apk='${apk:-$ROOT/dist/kernist-manager-debug.apk}'; \
+   [ ! -f \"\$apk\" ] || ! unzip -p \"\$apk\" 'classes*.dex' 2>/dev/null | rg -q 'androidx/savedstate/ViewKt'"
+
+echo "== documents agree with the code they describe =="
+# ADR-008/009 described three peer daemons; ADR-010 replaced that with one
+# supervisor owning three domains. Prose that still promises peer daemons is
+# documentation drift that a reader would act on.
+cat > "$TMP/docs.sh" <<'DOCS'
+#!/bin/bash
+set -uo pipefail
+ROOT="$1"
+fail() { echo "  $*" >&2; exit 1; }
+
+grep -q '^## ADR-010' "$ROOT/docs/decisions.md" || fail "ADR-010 is missing"
+
+# ADR-003 must name the ADR that actually superseded it.
+grep -q 'superseded by ADR-008' "$ROOT/docs/decisions.md" \
+  || fail "ADR-003 does not point at ADR-008"
+
+# The superseded three-peer-daemon claim must be marked, not left as current.
+if grep -q 'which starts each daemon and composes' "$ROOT/docs/decisions.md"; then
+  grep -q 'Amended by ADR-010' "$ROOT/docs/decisions.md" \
+    || fail "three-peer-daemon text is unamended"
+fi
+
+# The provenance table must use the ADR-010 domain names.
+grep -q '| Feature | Domain | Engine |' "$ROOT/docs/design.md" \
+  || fail "design.md provenance table still uses the superseded Backend column"
+
+# The engine caps the ADR describes must be what the code does.
+grep -q 'shared_module_store.*geteuid' "$ROOT/userspace/kernistd/kernistd.py" \
+  || fail "ADR-010 claims _engine_caps gates mount on root; code does not"
+
+echo "DOCS_AGREE"
+DOCS
+chmod +x "$TMP/docs.sh"
+check "ADRs match the shipped code and the tables" \
+  "bash '$TMP/docs.sh' '$ROOT' | rg -qx 'DOCS_AGREE'"
+
 echo "== repo hygiene (what a stranger sees) =="
 check "LICENSE present" "[ -s '$ROOT/LICENSE' ]"
 check "LICENSE is GPL-3" "rg -q 'GNU GENERAL PUBLIC LICENSE' '$ROOT/LICENSE'"
 check "CONTRIBUTING present" "[ -s '$ROOT/CONTRIBUTING.md' ]"
 check "gitignore excludes apk" "rg -q '^\\*.apk' '$ROOT/.gitignore'"
+check "no compiled python is tracked" \
+  "[ -z \"\$(git -C '$ROOT' ls-files | rg '__pycache__|[.]pyc\$')\" ]"
+check "gitignore excludes python bytecode" \
+  "rg -q '__pycache__' '$ROOT/.gitignore'"
+
 check "gitignore excludes keystores" "rg -q 'keystore' '$ROOT/.gitignore'"
 check "no apk committed to git" "! git -C '$ROOT' ls-files | rg -q '\\.apk$'"
 check "no keystore committed to git" "! git -C '$ROOT' ls-files | rg -q '\\.(keystore|jks)\$'"
@@ -484,12 +718,12 @@ check "publish tag matches gradle version" \
 check "apk builder reads version from gradle" \
   "rg -q 'versionName *= *\\\"\\[\\^\\\"\\]\\*\\\"' '$ROOT/scripts/build-apk.sh' || ! rg -q -- '--version-name \"[0-9]' '$ROOT/scripts/build-apk.sh'"
 check "publish dry-run works without a token" \
-  "OMNIROOT_TOKEN_FILE='$TMP/nonexistent' GITHUB_TOKEN= GH_TOKEN= bash '$ROOT/scripts/publish.sh' --dry-run"
+  "KERNIST_TOKEN_FILE='$TMP/nonexistent' GITHUB_TOKEN= GH_TOKEN= bash '$ROOT/scripts/publish.sh' --dry-run"
 # The refusal path must be isolated from the real credential file. If it is not,
 # publish.sh finds a token, proceeds into test.sh, and the two scripts recurse
 # forever -- which is exactly the hang this check now prevents.
 check "publish refuses without a token" \
-  "! OMNIROOT_TOKEN_FILE='$TMP/nonexistent' GITHUB_TOKEN= GH_TOKEN= bash '$ROOT/scripts/publish.sh'"
+  "! KERNIST_TOKEN_FILE='$TMP/nonexistent' GITHUB_TOKEN= GH_TOKEN= bash '$ROOT/scripts/publish.sh'"
 check "manifest parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/AndroidManifest.xml')\""
 check "app icon vector parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/res/drawable/ic_launcher_foreground.xml')\""
 check "adaptive icon parses" "python3 -c \"import xml.dom.minidom as m;m.parse('$ROOT/manager/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml')\""
@@ -500,8 +734,8 @@ check "gradle declares compose" "rg -q 'compose = true' '$ROOT/manager/app/build
 # removing it). Icons are hand-built ImageVectors in ui/OmniIcons.kt instead.
 check "gradle has no icons-extended" "! rg -q 'material-icons-extended' '$ROOT/manager/app/build.gradle.kts'"
 check "gradle has no icons-core" "! rg -q 'material-icons-core' '$ROOT/manager/app/build.gradle.kts'"
-check "icons are hand-built vectors" "rg -q 'addPathNodes' '$ROOT/manager/app/src/main/java/dev/omniroot/manager/ui/OmniIcons.kt'"
-check "manifest receiver resolves" "rg -q 'class BootReceiver' '$ROOT/manager/app/src/main/java/dev/omniroot/manager/BootReceiver.kt'"
+check "icons are hand-built vectors" "rg -q 'addPathNodes' '$ROOT/manager/app/src/main/java/dev/kernist/manager/ui/OmniIcons.kt'"
+check "manifest receiver resolves" "rg -q 'class BootReceiver' '$ROOT/manager/app/src/main/java/dev/kernist/manager/BootReceiver.kt'"
 check "every kotlin file declares a package" "! rg --files-without-match '^package ' '$ROOT/manager/app/src/main/java' -g '*.kt'"
 
 echo

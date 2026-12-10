@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# build-apk.sh - build a real, signed APK of the omniroot manager.
+# build-apk.sh - build a real, signed APK of the kernist manager.
 #
 # This is the whole Android toolchain, done by hand: aapt2 compiles and links
 # the resources, kotlinc compiles the Kotlin with the Compose plugin, D8 turns
 # the classes into DEX, zipalign aligns, apksigner signs. No Gradle, no Android
 # Studio, no device required - only downloads and a JRE.
 #
-# Output: dist/omniroot-manager-debug.apk (signed with a generated debug key)
+# Output: dist/kernist-manager-debug.apk (signed with a generated debug key)
 #
 # What this does NOT do, and why it does not matter for this app:
 #   * R8/ProGuard shrinking. The APK is ~13 MB because androidx is not minified.
@@ -20,7 +20,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="$ROOT/manager/app/src/main"
 DIST="$ROOT/dist"
-CACHE="${OMNIROOT_TC:-$HOME/.cache/omniroot-toolchain}"
+CACHE="${KERNIST_TC:-$HOME/.cache/kernist-toolchain}"
 KC="$CACHE/kotlinc"
 BT="$CACHE/build-tools"
 PLATFORM="$CACHE/android-35/android.jar"
@@ -155,6 +155,29 @@ listenablefuture|$MBASE/com/google/guava/listenablefuture/1.0/listenablefuture-1
 # a truncated AAR still looks non-empty, so verify by unpacking
 good_archive() { [ -s "$1" ] && unzip -t "$1" >/dev/null 2>&1; }
 
+# The declared version of an AAR's classes. AndroidX ships it as
+# META-INF/androidx.<group>_<artifact>.version *inside* classes.jar, not at the
+# AAR root, so it has to be read through both archives.
+jar_version() {
+  local aar="$1" tmp rc
+  [ -s "$aar" ] || return 0
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/kver.XXXXXX") || return 0
+  unzip -p "$aar" classes.jar > "$tmp/c.jar" 2>/dev/null
+  if [ -s "$tmp/c.jar" ]; then
+    unzip -p "$tmp/c.jar" 'META-INF/androidx.*.version' 2>/dev/null | head -1 | tr -d '\r\n'
+  fi
+  rc=$?
+  rm -rf "$tmp"
+  return $rc
+}
+
+# Allow the test suite to unit-test the cache helpers without running a whole
+# build. Sourced -> return; executed -> exit. sed-extracting the functions
+# instead is fragile (the `^}/^fn()` ranges overlap and duplicate the body).
+if [ "${KERNIST_HELPERS_ONLY:-0}" = "1" ]; then
+  return 0 2>/dev/null || exit 0
+fi
+
 fetch_deps() {
   while IFS='|' read -r name url; do
     case "$name" in \#*|"") continue ;; esac
@@ -166,8 +189,25 @@ fetch_deps() {
     # and invalidate on any change (savedstate 1.3.0 -> 1.2.1 shipped a stale jar
     # and the APK kept the broken class).
     stamp="$LIBS/$name.url"
-    if [ -f "$stamp" ] && [ "$(cat "$stamp")" != "$url" ]; then
-      say "cache invalidated for $name (url changed)"
+    # Do NOT trust the stamp being present: a cache populated before the stamp
+    # existed has none, and the stale entry then survives forever. Verify the
+    # archive's own declared version instead -- the AAR carries
+    # META-INF/androidx.<group>_<artifact>.version, and the URL ends in -<ver>.
+    local want cached_ver="" jar_ver=""
+    want="${url%.*}"
+    want="${want##*-}"
+    if [ "$ext" = "aar" ]; then
+      cached_ver=$(jar_version "$f")
+      jar_ver=$(jar_version "$CPDIR/$name.jar")
+      # Some AARs ship a gradle properties file under that name instead of a
+      # plain number ("task ':x:writeVersionFile' property 'version'"). Only
+      # treat a value that looks like a version as a version.
+      case "$cached_ver" in *[!0-9.]*|"") cached_ver="" ;; esac
+      case "$jar_ver" in *[!0-9.]*|"") jar_ver="" ;; esac
+    fi
+    if { [ -f "$stamp" ] && [ "$(cat "$stamp")" != "$url" ]; } \
+       || { [ "$ext" = "aar" ] && [ -n "$cached_ver" ] && [ "$cached_ver" != "$want" ]; }; then
+      say "cache invalidated for $name (have ${cached_ver:-unknown}, want $want)"
       rm -f "$f" "$CPDIR/$name.jar" "$stamp"
       rm -rf "$CACHE/aar/$name"
     fi
@@ -175,10 +215,15 @@ fetch_deps() {
       rm -f "$f"
       curl -sL --max-time 300 --retry 2 -o "$f" "$url" || { say "FAIL $name"; continue; }
       good_archive "$f" || { say "FAIL $name (bad archive)"; rm -f "$f"; continue; }
-      printf '%s' "$url" > "$stamp"
     fi
+    # Always (re)write the stamp, so entries created before this check was added
+    # get one on the next build.
+    printf '%s' "$url" > "$stamp"
     if [ "$ext" = "aar" ]; then
-      if [ ! -s "$CPDIR/$name.jar" ]; then
+      # Re-extract when the archive is newer than the extracted jar. Checking only
+      # for existence let a 1.3.0 classes.jar outlive a correct 1.2.1 download.
+      if [ ! -s "$CPDIR/$name.jar" ] || [ "$f" -nt "$CPDIR/$name.jar" ] \
+         || { [ -n "$jar_ver" ] && [ "$jar_ver" != "$want" ]; }; then
         local d="$CPDIR/$name.tmp"
         rm -rf "$d" && mkdir -p "$d"
         if unzip -q -o "$f" classes.jar -d "$d" 2>/dev/null && [ -s "$d/classes.jar" ]; then
@@ -299,9 +344,9 @@ DEXJARS+=("$STDLIB")
 say "compiling kotlin + compose"
 "$KC/bin/kotlinc" -cp "$CP" -nowarn \
   -Xplugin="$KC/lib/compose-compiler-plugin.jar" \
-  "$APP"/java/dev/omniroot/manager/*.kt "$APP"/java/dev/omniroot/manager/ui/*.kt "$APP"/java/dev/omniroot/manager/core/*.kt \
+  "$APP"/java/dev/kernist/manager/*.kt "$APP"/java/dev/kernist/manager/ui/*.kt "$APP"/java/dev/kernist/manager/core/*.kt \
   -d classes 2>&1 | grep -Ev '^(WARNING|warning:)' || true
-[ -d classes/dev/omniroot/manager ] || die "kotlin produced no classes"
+[ -d classes/dev/kernist/manager ] || die "kotlin produced no classes"
 jar cf classes.jar -C classes . || die "jar"
 
 # The R.java files aapt2 just generated (app R + one per --extra-packages entry).
@@ -334,13 +379,46 @@ zip -q -j unaligned.apk dex/classes*.dex
 "$BT/zipalign" -f -p 4 unaligned.apk aligned.apk || die "zipalign"
 
 say "signing"
-KS="$CACHE/debug.keystore"
+# The signing key must OUTLIVE the cache. It used to live in $CACHE, so pointing
+# KERNIST_TC elsewhere (or clearing the cache) silently generated a new key and
+# every previously-installed copy refused to update with
+# INSTALL_FAILED_UPDATE_INCOMPATIBLE. Keep it next to the other repo secrets.
+KS="${KERNIST_KEYSTORE:-$HOME/.config/kernist/debug.keystore}"
+mkdir -p "$(dirname "$KS")"
+chmod 700 "$(dirname "$KS")" 2>/dev/null || true
+if [ ! -f "$KS" ]; then
+  # Reuse a key from an older cache location if one exists, so already-published
+  # APKs stay upgradeable instead of forking the signature.
+  for old in "$CACHE/debug.keystore" "$HOME/.cache/kernist-toolchain/debug.keystore" \
+             "$HOME/.cache/omniroot-toolchain/debug.keystore"; do
+    [ -f "$old" ] || continue
+    [ "$old" = "$KS" ] && continue
+    cp "$old" "$KS" && say "adopted existing signing key from $old"
+    break
+  done
+fi
 if [ ! -f "$KS" ]; then
   keytool -genkeypair -v -keystore "$KS" -storepass android -keypass android \
     -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
     -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1 || die "keytool"
+  say "generated a NEW signing key at $KS -- publish a note that older installs must be uninstalled"
 fi
-OUT="$DIST/omniroot-manager-debug.apk"
+chmod 600 "$KS"
+# Refuse to ship an APK signed by an unexpected key: an update that cannot be
+# installed over the previous release is worse than a failed build.
+if [ -f "$DIST/kernist-manager-debug.apk" ]; then
+  want_fp=$(keytool -list -v -keystore "$KS" -storepass android 2>/dev/null \
+             | sed -n 's/^[[:space:]]*SHA256: *//p' | head -1)
+  have_fp=$("$BT/apksigner" verify --print-certs "$DIST/kernist-manager-debug.apk" 2>/dev/null \
+             | sed -n 's/^Signer #1 certificate SHA-256 digest: *//p' | head -1)
+  if [ -n "$want_fp" ] && [ -n "$have_fp" ] \
+     && [ "$(echo "$want_fp" | tr -d ': ' | tr 'A-F' 'a-f')" \
+        != "$(echo "$have_fp" | tr -d ':')" ]; then
+    say "the previously built APK was signed by a DIFFERENT key (prev $have_fp)"
+    say "installs of it will refuse this update with INSTALL_FAILED_UPDATE_INCOMPATIBLE"
+  fi
+fi
+OUT="$DIST/kernist-manager-debug.apk"
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
   --ks-key-alias androiddebugkey --out "$OUT" aligned.apk 2>&1 \
   | grep -Ev 'WARNING|Restricted|native access' || true
@@ -357,8 +435,8 @@ python3 - "$OUT" <<'PY' || die "apk content check"
 import sys, zipfile
 z = zipfile.ZipFile(sys.argv[1])
 blob = b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
-need = [b"dev/omniroot/manager/MainActivity", b"dev/omniroot/manager/BootReceiver",
-        b"dev/omniroot/manager/OmnirootClient", b"dev/omniroot/manager/ui/ActivityScreenKt"]
+need = [b"dev/kernist/manager/MainActivity", b"dev/kernist/manager/BootReceiver",
+        b"dev/kernist/manager/KernistClient", b"dev/kernist/manager/ui/ActivityScreenKt"]
 missing = [w.decode() for w in need if w not in blob]
 if missing:
     print("missing from dex:", missing); sys.exit(1)

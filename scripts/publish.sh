@@ -9,19 +9,19 @@
 #   https://github.com/settings/tokens   (classic, scope: repo)
 # then either:
 #   export GH_TOKEN=ghp_xxx        (or GITHUB_TOKEN)
-#   echo ghp_xxx > ~/.config/omniroot/github-token && chmod 600 ...
+#   echo ghp_xxx > ~/.config/kernist/github-token && chmod 600 ...
 #
 # The token is never written into the repo and never passed on a command line
 # that shows up in `ps` - it goes through an env var and a 600-permission file.
 #
 # What it does NOT do: pick a name for you. Set REPO_NAME if you want something
-# other than omniroot.
+# other than kernist.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 1
 
-REPO_NAME="${REPO_NAME:-omniroot}"
+REPO_NAME="${REPO_NAME:-kernist}"
 VISIBILITY="${VISIBILITY:-public}"
 # VERSION is derived from the built APK, not written twice. A release once went
 # out as v0.1.0 while the APK inside said 0.1: the tag and the artefact disagreed
@@ -29,7 +29,7 @@ VISIBILITY="${VISIBILITY:-public}"
 GRADLE_FILE="$ROOT/manager/app/build.gradle.kts"
 _VERSION_NAME=$(sed -n 's/.*versionName *= *"\([^"]*\)".*/\1/p' "$GRADLE_FILE" | head -1)
 VERSION="${VERSION:-${_VERSION_NAME:-0.1}}"
-TOKEN_FILE="${OMNIROOT_TOKEN_FILE:-$HOME/.config/omniroot/github-token}"
+TOKEN_FILE="${KERNIST_TOKEN_FILE:-$HOME/.config/kernist/github-token}"
 DRY=0
 [ "${1:-}" = "--dry-run" ] && DRY=1
 
@@ -56,7 +56,7 @@ if [ -z "$(git config user.name)" ] || [ -z "$(git config user.email)" ]; then
 fi
 
 # a build that is not in the repo is a build nobody can reproduce
-[ -f "$ROOT/dist/omniroot-manager-debug.apk" ] || {
+[ -f "$ROOT/dist/kernist-manager-debug.apk" ] || {
   say "no APK yet, building it"
   run bash "$ROOT/scripts/build-apk.sh" || die "apk build"
 }
@@ -67,12 +67,12 @@ if [ "$DRY" = 0 ]; then
   # Without this guard, publish -> test -> publish -> ... never terminates, which
   # is exactly what happened: a 66-minute hung run. The outer test run already
   # proved the suite passes, so skip it.
-  if [ -n "${OMNIROOT_IN_TEST:-}" ]; then
+  if [ -n "${KERNIST_IN_TEST:-}" ]; then
     say "already inside scripts/test.sh, not re-running it"
   else
-    OMNIROOT_IN_TEST=1 bash "$ROOT/scripts/test.sh" >/tmp/omniroot-test.log 2>&1 || {
-      tail -20 /tmp/omniroot-test.log; die "tests failed, not publishing"; }
-    tail -2 /tmp/omniroot-test.log
+    KERNIST_IN_TEST=1 bash "$ROOT/scripts/test.sh" >/tmp/kernist-test.log 2>&1 || {
+      tail -20 /tmp/kernist-test.log; die "tests failed, not publishing"; }
+    tail -2 /tmp/kernist-test.log
   fi
 else
   say "[dry-run] skip tests"
@@ -140,7 +140,7 @@ fi
 
 # ------------------------------------------------------------------ release
 TAG="v$VERSION"
-APK="$ROOT/dist/omniroot-manager-debug.apk"
+APK="$ROOT/dist/kernist-manager-debug.apk"
 say "creating release $TAG with the APK"
 
 # delete a pre-existing release/tag so re-running is safe
@@ -153,15 +153,15 @@ api, owner, repo, tag, ver = sys.argv[1:6]
 print(json.dumps({
     "tag_name": tag,
     "target_commitish": "main",
-    "name": f"omniroot {ver} - manager APK",
+    "name": f"kernist {ver} - manager APK",
     "body": (
         "Debug-signed manager APK, built by `scripts/build-apk.sh` with no Android\n"
         "SDK (aapt2 -> kotlinc + Compose -> d8 -> zipalign -> apksigner).\n\n"
-        "**This is the manager app only.** It needs the `omnirootd` daemon to do\n"
+        "**This is the manager app only.** It needs the `kernistd` daemon to do\n"
         "anything; without it the app opens and says so. There is no flashable boot\n"
         "image yet - the kernel backend is the remaining work, see docs/scope.md.\n\n"
         "Signed with a self-signed debug key, so sideload only:\n"
-        f"`adb install omniroot-manager-{ver}.apk`"
+        f"`adb install kernist-manager-{ver}.apk`"
     ),
     "draft": False,
     "prerelease": True,
@@ -178,7 +178,7 @@ say "release id $REL_ID"
 curl -sf "${auth[@]}" -X POST \
   -H "Content-Type: application/vnd.android.package-archive" \
   --data-binary "@$APK" \
-  "https://uploads.github.com/repos/$OWNER/$REPO_NAME/releases/$REL_ID/assets?name=omniroot-manager-$VERSION.apk" \
+  "https://uploads.github.com/repos/$OWNER/$REPO_NAME/releases/$REL_ID/assets?name=kernist-manager-$VERSION.apk" \
   >/dev/null || die "asset upload failed"
 
 say "done: https://github.com/$OWNER/$REPO_NAME/releases/tag/$TAG"

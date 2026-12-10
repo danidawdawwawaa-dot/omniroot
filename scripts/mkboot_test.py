@@ -2,7 +2,7 @@
 """mkboot_test.py - fabricate a valid Android boot image for testing the patcher.
 
 Builds a header_version 0 or 3 boot image whose ramdisk is a real gzip'd cpio
-containing a stub `init`, so omniroot-patch can be exercised end to end without
+containing a stub `init`, so kernist-patch can be exercised end to end without
 an Android device. Not a real device image: the kernel payload is a fake ARM64
 header.
 """
@@ -49,7 +49,7 @@ def fake_kernel(size=0x2000):
 def build(header_version, page_size, out_path, kernel_release=None):
     entries = [
         ("init", 0o100755, b"#!/system/bin/sh\n# stub android init\n"),
-        ("init.rc", 0o100644, b"on early-init\n    setprop ro.omniroot 1\n"),
+        ("init.rc", 0o100644, b"on early-init\n    setprop ro.kernist 1\n"),
         ("sbin/", 0o040755, b""),
     ]
     rd = gzip.compress(cpio_build(entries), mtime=0)
@@ -67,7 +67,7 @@ def build(header_version, page_size, out_path, kernel_release=None):
         struct.pack_into("<I", hdr, 40, header_version)
         struct.pack_into("<I", hdr, 164, hdr_size)
         hdr[48 : 48 + 16] = b"omnitest"
-        hdr[64 : 64 + 32] = b"omniroot-test-cmdline"
+        hdr[64 : 64 + 32] = b"kernist-test-cmdline"
         body = bytes(hdr)
         body += b"\x00" * (align(len(body), page_size) - len(body))
         body += kernel + b"\x00" * (align(len(kernel), page_size) - len(kernel))

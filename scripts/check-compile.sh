@@ -14,13 +14,13 @@
 # What it does NOT check: resources/aapt2, DEX, packaging, manifest merging.
 # For that you still need `./gradlew :app:assembleDebug` with the SDK installed.
 #
-# Everything is cached under $HOME/.cache/omniroot-toolchain, ~200 MB total,
+# Everything is cached under $HOME/.cache/kernist-toolchain, ~200 MB total,
 # and is downloaded once.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SRC="$ROOT/manager/app/src/main/java/dev/omniroot/manager"
-CACHE="${OMNIROOT_TC:-$HOME/.cache/omniroot-toolchain}"
+SRC="$ROOT/manager/app/src/main/java/dev/kernist/manager"
+CACHE="${KERNIST_TC:-$HOME/.cache/kernist-toolchain}"
 KC="$CACHE/kotlinc"
 PLATFORM="$CACHE/android-35/android.jar"
 LIBS="$CACHE/libs"
@@ -198,11 +198,11 @@ fi
 
 # every screen and entry point must have produced a class
 bad=0
-for c in MainActivity BootReceiver OmnirootClient core/LocalState \
+for c in MainActivity BootReceiver KernistClient core/LocalState \
          ui/StatusAndModulesKt ui/StoreAndAppsKt ui/ActivityScreenKt \
          ui/SettingsScreenKt ui/CreditsScreenKt ui/ComponentsKt \
          ui/ThemeKt ui/OmniIcons; do
-  if [ ! -f "$OUT/dev/omniroot/manager/$c.class" ]; then
+  if [ ! -f "$OUT/dev/kernist/manager/$c.class" ]; then
     echo "  FAIL missing class for $c"; bad=1
   fi
 done

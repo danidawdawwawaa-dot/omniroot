@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """check-contract.py - verify the daemon JSON matches what the app parses.
 
-The manager talks to `omnirootd` by parsing JSON (OmnirootClient.kt). Nothing in
+The manager talks to `kernistd` by parsing JSON (KernistClient.kt). Nothing in
 Kotlin or Python would catch a renamed field: `optString("versionCode")` on a
 daemon emitting `version_code` silently yields 0, and the UI shows nonsense
 instead of failing.
@@ -22,7 +22,7 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-DAEMON = os.path.join(ROOT, "userspace", "omnirootd", "omnirootd.py")
+DAEMON = os.path.join(ROOT, "userspace", "kernistd", "kernistd.py")
 
 problems = []
 checked = 0
@@ -108,7 +108,7 @@ def main():
     daemon(state, "module", "install", mod)
     daemon(state, "repo", "add", "t", "--url", "file://" + index)
 
-    # ---- health()          OmnirootClient.kt: backend, modules, grants, repos
+    # ---- health()          KernistClient.kt: backend, modules, grants, repos
     need(daemon(state, "health"), "backend", "modules", "grants", "repos", ctx="health")
 
     # ---- caps()            grant, profile, hide, kpm, ephemeral_key, zygote_hook
@@ -256,7 +256,7 @@ def main():
                 "ksu",
                 "apatch",
                 "magisk",
-                "omniroot",
+                "kernist",
             ):
                 problems.append(
                     "backends.layers.%s.provider %r is not a known provider"
@@ -266,8 +266,8 @@ def main():
     # if this ever reports enforced without root, the UI would lie.
     if "mount" in layers:
         checked += 1
-        if layers["mount"].get("provider") != "omniroot":
-            problems.append("mount layer must be owned by omniroot (ADR-002)")
+        if layers["mount"].get("provider") != "kernist":
+            problems.append("mount layer must be owned by kernist (ADR-002)")
 
     # ---- daemons()         the three vendored upstream daemons (ADR-009)
     d = daemon(state, "daemons") or {}
