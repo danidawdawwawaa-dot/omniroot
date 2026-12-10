@@ -4,7 +4,7 @@
          MaterialTheme). This XML theme only has to stop a mismatched colour
          flashing before the first frame, so it deliberately depends on nothing
          but the platform: no Material Components, no appcompat. -->
-    <style name="Theme.Omniroot" parent="android:Theme.Material.NoActionBar">
+    <style name="Theme.Kernist" parent="android:Theme.Material.NoActionBar">
         <item name="android:statusBarColor">@color/omni_background</item>
         <item name="android:navigationBarColor">@color/omni_background</item>
         <item name="android:windowBackground">@color/omni_background</item>

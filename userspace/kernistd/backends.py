@@ -17,7 +17,7 @@ So a device should run **all three layers at once**, and the merged result is
 strictly more capable than any one alone. This module expresses that.
 
 What is kept from the old design: `backend` is still a persisted, selectable
-name, and `omnirootd backend get` still prints a single value -- but that value
+name, and `kernistd backend get` still prints a single value -- but that value
 is now the **composition mode** (`merged` when more than one layer is present),
 because existing callers, tests and the manager parse it that way. The
 individual layer state is reported by `backends` and `layers`.
@@ -25,7 +25,7 @@ individual layer state is reported by `backends` and `layers`.
 Vocabulary, matching how the upstreams actually work:
 
   layer     a capability domain the device has (grants / kernel / mount)
-  provider  which upstream contributed it (ksu / apatch / magisk / omniroot)
+  provider  which upstream contributed it (ksu / apatch / magisk / kernist)
   mode      how the layers are combined: merged | partial | single
 
 Nothing here is a "fallback": `userspace` is not a degraded `app_profile`. It is
@@ -38,20 +38,20 @@ the filesystem layer, which the other two both still need.
 # filesystem driver the mount layer then uses.
 LAYERS = ("grants", "kernel", "mount")
 
-# Which provider owns each layer. `omniroot` means the merged stack supplies it
+# Which provider owns each layer. `kernist` means the merged stack supplies it
 # itself -- this is what makes the metamodule requirement disappear (ADR-002):
 # the mount layer is ours, not a third-party module's.
 PROVIDERS = {
     "grants": "ksu",
     "kernel": "apatch",
-    "mount": "omniroot",
+    "mount": "kernist",
 }
 
 PROVIDER_LABEL = {
     "ksu": "KernelSU",
     "apatch": "APatch",
     "magisk": "Magisk",
-    "omniroot": "omniroot",
+    "kernist": "kernist",
 }
 
 # Back-compat: these were the names `backend get/set` returned before the merge,
@@ -71,7 +71,7 @@ def compose(probe):
         {"app_profile": True, "kernelpatch": False, "userspace": True}
 
     i.e. the raw availability facts, which the caller gets from the kernel
-    (`omnirootd caps`) or, on a stock device, from plain file checks.
+    (`kernistd caps`) or, on a stock device, from plain file checks.
 
     Returns a dict with the layers that are actually usable and the mode that
     describes the combination. A layer whose provider is unavailable is dropped
@@ -89,7 +89,7 @@ def compose(probe):
         # Filesystem layer. Always present -- even with no root the module tree
         # and its plan exist, they just are not mounted. `enforced` is False so
         # nothing downstream can mistake "planned" for "mounted".
-        layers["mount"] = {"provider": "omniroot", "enforced": False}
+        layers["mount"] = {"provider": "kernist", "enforced": False}
 
     active = [k for k in LAYERS if k in layers]
     if len(active) == len(LAYERS):
@@ -142,7 +142,7 @@ def probe_from_fs(root, exists=__import__("os").path.exists):
 
 
 def summary(desc):
-    """One-line human summary, used by `omnirootd backends` and the manager."""
+    """One-line human summary, used by `kernistd backends` and the manager."""
     if desc["mode"] == "none":
         return "no layers"
     parts = []
@@ -202,14 +202,14 @@ def _selftest():
     chk("no phantom kernel", "kernel" not in bare["layers"])
 
     # The mount layer belongs to us, which is what removes the metamodule need.
-    chk("mount layer is ours", full["layers"]["mount"]["provider"] == "omniroot")
+    chk("mount layer is ours", full["layers"]["mount"]["provider"] == "kernist")
     chk("no metamodule in unlocked", not any("meta" in u for u in full["unlocked"]))
 
     chk(
         "summary merged",
-        summary(full) == "grants:KernelSU + kernel:APatch + mount:omniroot",
+        summary(full) == "grants:KernelSU + kernel:APatch + mount:kernist",
     )
-    chk("summary bare", summary(bare) == "mount:omniroot")
+    chk("summary bare", summary(bare) == "mount:kernist")
     chk("summary none", summary(none) == "no layers")
 
     # Ordering is fixed so the manager can rely on it.

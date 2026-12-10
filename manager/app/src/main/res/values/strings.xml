@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">omniroot</string>
+    <string name="app_name">kernist</string>
     <string name="nav_status">Status</string>
     <string name="nav_modules">Modules</string>
     <string name="nav_store">Store</string>

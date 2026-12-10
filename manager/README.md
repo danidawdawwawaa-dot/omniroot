@@ -1,4 +1,4 @@
-# Omniroot Manager
+# Kernist Manager
 
 Material 3 app, one surface for all three root models.
 
@@ -35,7 +35,7 @@ colours converging on one node — the merge, literally.
 ```
 MainActivity.kt        drawer + bottom bar + snackbar shell, Destination enum
 BootReceiver.kt        BOOT_COMPLETED: boot counter + mark healthy (bootloop protect)
-OmnirootClient.kt      the only file that talks to omnirootd (JSON contract)
+KernistClient.kt      the only file that talks to kernistd (JSON contract)
 ui/Theme.kt            colour scheme + backendColor()
 ui/OmniIcons.kt        single source of iconography
 ui/Components.kt       Chip (tappable), DetailRow, SectionHeader, StatusDot, EmptyState
@@ -56,9 +56,9 @@ gradle wrapper --gradle-version 8.9   # once
 ```
 
 `minSdk 30` because the LKM/init_boot paths need Android 11+. The daemon binary
-is expected at `/data/adb/omniroot/omnirootd`; the app shells out to it with
-`--root /data/adb/omniroot`. Replace `OmnirootClient.exec()` with binder or the
-ioctls in `kernel/omniroot.h` to drop the process hop.
+is expected at `/data/adb/kernist/kernistd`; the app shells out to it with
+`--root /data/adb/kernist`. Replace `KernistClient.exec()` with binder or the
+ioctls in `kernel/kernist.h` to drop the process hop.
 
 ## Verifying without a compile
 
@@ -70,7 +70,7 @@ python3 ../scripts/check-contract.py   # daemon JSON vs what this client parses
 
 **`check-compile.sh` actually compiles the app.** No Android SDK is needed: it
 fetches the Kotlin compiler, the Android platform 35 jar and the Compose/AndroidX
-jars once into `~/.cache/omniroot-toolchain` (~340 MB), then runs `kotlinc` with
+jars once into `~/.cache/kernist-toolchain` (~340 MB), then runs `kotlinc` with
 the Compose compiler plugin over every source file. 117 classes from 11 files.
 It caught two real bugs that all the static checks passed:
 
@@ -89,7 +89,7 @@ gradle/manifest/res files present, every `android:name` in the manifest resolvin
 to a real Kotlin class (a declared receiver with no class is an install-time
 crash), and every permission used in code being declared.
 
-`check-contract.py` is the important one for `OmnirootClient.kt`: it runs the
+`check-contract.py` is the important one for `KernistClient.kt`: it runs the
 real daemon and asserts every field this client reads is actually emitted. A
 renamed key would otherwise compile fine and silently render as `0` or `""` —
 `optString("versionCode")` on a daemon emitting `version_code` gives no error,

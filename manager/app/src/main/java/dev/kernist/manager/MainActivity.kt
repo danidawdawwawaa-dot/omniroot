@@ -1,4 +1,4 @@
-package dev.omniroot.manager
+package dev.kernist.manager
 
 import android.os.Bundle
 import java.io.File
@@ -35,29 +35,32 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import dev.omniroot.manager.core.LocalState
-import dev.omniroot.manager.ui.ApacheCreditsScreen
-import dev.omniroot.manager.ui.ActivityScreen
-import dev.omniroot.manager.ui.AppsScreen
-import dev.omniroot.manager.ui.ModulesScreen
-import dev.omniroot.manager.ui.OmniIcons
-import dev.omniroot.manager.ui.OmnirootTheme
-import dev.omniroot.manager.ui.SettingsScreen
-import dev.omniroot.manager.ui.StatusScreen
-import dev.omniroot.manager.ui.StoreScreen
-import dev.omniroot.manager.ui.UiMessage
+import dev.kernist.manager.core.LocalState
+import dev.kernist.manager.ui.ApacheCreditsScreen
+import dev.kernist.manager.ui.ActivityScreen
+import dev.kernist.manager.ui.AppsScreen
+import dev.kernist.manager.ui.BootImageScreen
+import dev.kernist.manager.ui.HidingScreen
+import dev.kernist.manager.ui.SuperkeyScreen
+import dev.kernist.manager.ui.ModulesScreen
+import dev.kernist.manager.ui.OmniIcons
+import dev.kernist.manager.ui.KernistTheme
+import dev.kernist.manager.ui.SettingsScreen
+import dev.kernist.manager.ui.StatusScreen
+import dev.kernist.manager.ui.StoreScreen
+import dev.kernist.manager.ui.UiMessage
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // The in-app engine keeps every screen working when the daemon is absent
-        // (stock device, or the app installed before omniroot). It lives in
+        // (stock device, or the app installed before kernist). It lives in
         // app-private storage because /data/adb is not writable without root.
-        val local = LocalState(File(filesDir, "omniroot-state"))
-        val client = OmnirootClient(local = local)
+        val local = LocalState(File(filesDir, "kernist-state"))
+        val client = KernistClient(local = local)
         setContent {
-            OmnirootTheme { OmnirootApp(client) }
+            KernistTheme { KernistApp(client) }
         }
     }
 }
@@ -73,6 +76,9 @@ enum class Destination(
     Modules("Modules", "Installed modules", OmniIcons.Modules, true),
     Store("Store", "Browse and update modules", OmniIcons.Store, true),
     Apps("Apps", "Root grants and app profiles", OmniIcons.Apps, true),
+    Boot("Boot image", "Inspect, patch and verify boot.img", OmniIcons.Build, false),
+    Hiding("Hiding", "Denylist and what an app can see", OmniIcons.Hide, false),
+    Superkey("Superkey", "Per-boot authorisation secret", OmniIcons.Key, false),
     Activity("Activity", "Audit trail of every change", OmniIcons.Activity, false),
     Settings("Settings", "Backend, repositories, migration", OmniIcons.Settings, false),
     Credits("Credits", "What this merges, and licences", OmniIcons.Build, false),
@@ -80,7 +86,7 @@ enum class Destination(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun OmnirootApp(client: OmnirootClient) {
+fun KernistApp(client: KernistClient) {
     var current by remember { mutableStateOf(Destination.Status) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -98,7 +104,7 @@ fun OmnirootApp(client: OmnirootClient) {
             ModalDrawerSheet {
                 Column(Modifier.padding(20.dp)) {
                     Text(
-                        "omniroot",
+                        "kernist",
                         fontWeight = FontWeight.Bold,
                         style = MaterialTheme.typography.headlineSmall,
                     )
@@ -161,6 +167,9 @@ fun OmnirootApp(client: OmnirootClient) {
                         Destination.Modules -> ModulesScreen(client, ::notify)
                         Destination.Store -> StoreScreen(client, ::notify)
                         Destination.Apps -> AppsScreen(client, ::notify)
+                        Destination.Boot -> BootImageScreen(client, ::notify)
+                        Destination.Hiding -> HidingScreen(client, ::notify)
+                        Destination.Superkey -> SuperkeyScreen(client, ::notify)
                         Destination.Activity -> ActivityScreen(client, ::notify)
                         Destination.Settings -> SettingsScreen(client, ::notify)
                         Destination.Credits -> ApacheCreditsScreen()

@@ -28,7 +28,7 @@ import zipfile
 
 MAX_ZIP_BYTES = 256 * 1024 * 1024  # refuse absurd modules
 MAX_UNCOMPRESSED = 1024 * 1024 * 1024  # zip-bomb guard
-USER_AGENT = "omnirootd/0.1 (+https://github.com/omniroot)"
+USER_AGENT = "kernistd/0.1 (+https://github.com/kernist)"
 
 
 # --------------------------------------------------------------------- repos

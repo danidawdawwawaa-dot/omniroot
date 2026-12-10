@@ -1,4 +1,4 @@
-package dev.omniroot.manager.ui
+package dev.kernist.manager.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -40,7 +40,7 @@ fun ApacheCreditsScreen(modifier: Modifier = Modifier) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("What this is", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "omniroot merges three root solutions into one project: a single " +
+                        "kernist merges three root solutions into one project: a single " +
                             "daemon, one state directory, one module contract, one manager, " +
                             "and a swappable privilege backend. A device gets the best " +
                             "backend its kernel supports — the manager does not care which.",

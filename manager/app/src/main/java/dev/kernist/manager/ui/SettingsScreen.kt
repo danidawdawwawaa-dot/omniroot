@@ -1,4 +1,4 @@
-package dev.omniroot.manager.ui
+package dev.kernist.manager.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -26,17 +26,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import dev.omniroot.manager.OmnirootClient
-import dev.omniroot.manager.OmnirootClient.Repo
+import dev.kernist.manager.KernistClient
+import dev.kernist.manager.KernistClient.Repo
 import kotlinx.coroutines.launch
 
 @Composable
 fun SettingsScreen(
-    client: OmnirootClient,
+    client: KernistClient,
     onMessage: (UiMessage) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var stack by remember { mutableStateOf(OmnirootClient.Stack.empty) }
+    var stack by remember { mutableStateOf(KernistClient.Stack.empty) }
     var repos by remember { mutableStateOf<List<Repo>?>(null) }
     var newName by remember { mutableStateOf("") }
     var newUrl by remember { mutableStateOf("") }
@@ -61,14 +61,14 @@ fun SettingsScreen(
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 SectionHeader("Merged stack")
                 Text(
-                    "omniroot runs all three upstreams at once: KernelSU's " +
+                    "kernist runs all three upstreams at once: KernelSU's " +
                         "authorisation model, APatch's kernel payloads, and Magisk's " +
                         "systemless mounts. These are layers, not a choice — a device " +
                         "with all three is strictly more capable than any one alone.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                for (l in OmnirootClient.Layer.order) {
+                for (l in KernistClient.Layer.order) {
                     val active = stack.layers.firstOrNull { it.layer == l }
                     Row(
                         Modifier.fillMaxWidth(),
@@ -81,9 +81,9 @@ fun SettingsScreen(
                             onCheckedChange = { want ->
                                 scope.launch {
                                     val id = when (l) {
-                                        OmnirootClient.Layer.Grants -> "app_profile"
-                                        OmnirootClient.Layer.Kernel -> "kernelpatch"
-                                        OmnirootClient.Layer.Mount -> "userspace"
+                                        KernistClient.Layer.Grants -> "app_profile"
+                                        KernistClient.Layer.Kernel -> "kernelpatch"
+                                        KernistClient.Layer.Mount -> "userspace"
                                     }
                                     runCatching { if (want) client.addLayer(id) else client.addLayer(null) }
                                         .onSuccess {
@@ -228,7 +228,7 @@ fun SettingsScreen(
                 DetailRow("State directory", client.stateDirLabel(), mono = true)
                 DetailRow("Daemon", client.binaryLabel(), mono = true)
                 Text(
-                    "omniroot merges Magisk, KernelSU and APatch: one daemon, one " +
+                    "kernist merges Magisk, KernelSU and APatch: one daemon, one " +
                         "module contract, one manager, swappable privilege backend.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

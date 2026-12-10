@@ -23,7 +23,7 @@ cd manager && ./gradlew :app:assembleDebug
 - **The kernel backend.** This is 90% of the remaining work and why there is no
   flashable image. `docs/scope.md` lists the six steps and the honest estimate.
   If you have rooted a GKI device before, this is the interesting part.
-- **`aarch64` testing of `omnirootd`** on a real `/data/adb/omniroot`, including
+- **`aarch64` testing of `kernistd`** on a real `/data/adb/kernist`, including
   what happens when the state directory is full or the SELinux context is wrong.
 - **Module repository shapes** that `store.py` does not parse yet. Send the
   `modules.json` and the expected result, not just "it broke".
@@ -40,7 +40,7 @@ cd manager && ./gradlew :app:assembleDebug
   negative-tested: breaking the thing it checks makes it fail. If your change
   makes a check fail, the check is usually right.
 - **New UI screens without a daemon command behind them.** The app renders what
-  `omnirootd` emits; `scripts/check-contract.py` exists because a renamed JSON
+  `kernistd` emits; `scripts/check-contract.py` exists because a renamed JSON
   key silently renders as `0` instead of erroring.
 
 ## Style

@@ -19,5 +19,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "omniroot-manager"
+rootProject.name = "kernist-manager"
 include(":app")

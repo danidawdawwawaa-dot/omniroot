@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""omniroot-patch - inspect and patch an Android boot image, pick a backend.
+"""kernist-patch - inspect and patch an Android boot image, pick a backend.
 
 Runs on a normal PC: no device, no NDK, no magiskboot required.
 
-  omniroot-patch inspect boot.img
-  omniroot-patch plan    boot.img
-  omniroot-patch patch   boot.img -o out.img
-  omniroot-patch verify  out.img
+  kernist-patch inspect boot.img
+  kernist-patch plan    boot.img
+  kernist-patch patch   boot.img -o out.img
+  kernist-patch verify  out.img
 
 Supports Android boot image header v0/v1/v2 (2048-byte pages) and v3/v4
 (4096-byte pages). Parsing is byte-exact; patching appends a cpio entry to the
@@ -16,6 +16,7 @@ KernelPatch/KPM payload.
 
 import argparse
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -278,11 +279,11 @@ def cpio_build(entries):
 # ---------------------------------------------------------------- payload
 
 INIT_HOOK = b"""#!/system/bin/sh
-# omniroot ramdisk init hook - appended by omniroot-patch
+# kernist ramdisk init hook - appended by kernist-patch
 # Runs before zygote; starts the daemon and loads Zygisk if present.
-OMNIROOT=/data/adb/omniroot
-if [ -x "$OMNIROOT/omnirootd" ]; then
-  "$OMNIROOT/omnirootd" --daemon --early-boot >"$OMNIROOT/logs/early.log" 2>&1 &
+KERNIST_DIR=/data/adb/kernist
+if [ -x "$KERNIST_DIR/kernistd" ]; then
+  "$KERNIST_DIR/kernistd" --daemon --early-boot >"$KERNIST_DIR/logs/early.log" 2>&1 &
 fi
 """
 
@@ -302,11 +303,16 @@ def patch_image(img, out_path, backend, dry_run=False, layers=None):
     new_entries = list(entries)
     # The image is patched for *every* layer the kernel supports, so the ramdisk
     # records the whole stack rather than one chosen backend (ADR-008).
-    layer_json = json.dumps(layers or {}).encode() + b"\n"
+    # Canonical form: sorted keys, no spaces. The Kotlin engine in the app writes
+    # the same bytes for the same input, so a patched image can be byte-compared
+    # between the two implementations (scripts/test.sh does exactly that).
+    layer_json = json.dumps(
+        layers or {}, sort_keys=True, separators=(",", ":")
+    ).encode() + b"\n"
     for path, data, mode in (
         ("sbin/omnihook.sh", INIT_HOOK, 0o100755),
-        ("omniroot/backend", backend.encode() + b"\n", 0o100644),
-        ("omniroot/layers.json", layer_json, 0o100644),
+        ("kernist/backend", backend.encode() + b"\n", 0o100644),
+        ("kernist/layers.json", layer_json, 0o100644),
     ):
         if path in names:
             new_entries = [(n, m, data if n == path else d) for n, m, d in new_entries]
@@ -341,8 +347,18 @@ def patch_image(img, out_path, backend, dry_run=False, layers=None):
     else:
         struct.pack_into("<I", out, 16, len(new_rd))
 
-    # v0/v1/v2: sections after the ramdisk moved, but their sizes are unchanged
-    # so only the total file length changes. Nothing else to fix.
+    # v0/v1/v2 carry a SHA-1 over kernel + ramdisk + second at offset 576 (the
+    # `id` field). Changing the ramdisk invalidates it, and a bootloader that
+    # verifies it will refuse the image. v3+ removed the field.
+    if hv < 3:
+        h = hashlib.sha1()
+        h.update(bytes(out[img.kernel_offset : img.kernel_offset + img.kernel_size]))
+        rd_off = img.ramdisk_offset
+        h.update(bytes(out[rd_off : rd_off + len(new_rd)]))
+        if getattr(img, "second_size", 0):
+            s_off = rd_off + align(len(new_rd), p)
+            h.update(bytes(out[s_off : s_off + img.second_size]))
+        out[576:596] = h.digest()
 
     plan = {
         "out": out_path,
@@ -396,7 +412,7 @@ def decide_backend(img, kernel_release=None, has_kallsyms=None):
 
     layers = {
         "mount": {
-            "provider": "omniroot",
+            "provider": "kernist",
             "enforced": ramdisk not in ("empty", "unknown"),
         }
     }
@@ -477,7 +493,7 @@ def cmd_inspect(args):
     for marker, label in (
         ("init", "android init"),
         ("overlay.d", "omnipatch/overlay dir"),
-        ("sbin/omnihook.sh", "omniroot hook present"),
+        ("sbin/omnihook.sh", "kernist hook present"),
         ("data/adb/magisk", "magisk in ramdisk"),
         ("data/adb/ksu", "kernelsu dir"),
         ("data/adb/ap", "apatch dir"),
@@ -515,8 +531,17 @@ def cmd_plan(args):
 def cmd_patch(args):
     img = load(args.image)
     mode, reasons, layers = decide_backend(img, args.kernel, args.kallsyms)
+    # An explicit --layers wins: the parity test needs both engines to receive
+    # byte-identical input, otherwise a difference in the recorded layers looks
+    # like a difference in the patcher.
+    if getattr(args, "layers", None):
+        layers = json.loads(args.layers)
+    if getattr(args, "backend", None):
+        # The flag exists to label the image for testing. It used to be accepted
+        # and silently ignored, which made `--backend userspace` a lie.
+        mode = args.backend
     # Patching installs every layer the kernel supports, not a chosen one. The
-    # `--backend` flag still overrides the *labelling* for testing.
+    # `--backend` flag overrides the *labelling*, not which layers are written.
     plan = patch_image(img, args.out, mode, args.dry_run, layers=layers)
     plan.setdefault("mode", mode)
     plan.setdefault("layers", layers)
@@ -534,7 +559,7 @@ def cmd_verify(args):
         return 1
     names = {n for n, _m, _d, _o, _t in cpio_iter(decompress(img.ramdisk(), comp))}
     ok = True
-    for req in ("sbin/omnihook.sh", "omniroot/backend"):
+    for req in ("sbin/omnihook.sh", "kernist/backend"):
         if req in names:
             print("ok:   %s present" % req)
         else:
@@ -548,7 +573,7 @@ def cmd_verify(args):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        prog="omniroot-patch",
+        prog="kernist-patch",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -573,7 +598,7 @@ def main(argv=None):
     common(p)
     p.set_defaults(func=cmd_plan)
 
-    p = sub.add_parser("patch", help="append the omniroot hook to the ramdisk")
+    p = sub.add_parser("patch", help="append the kernist hook to the ramdisk")
     common(p)
     p.add_argument("-o", "--out", required=True)
     p.add_argument(
@@ -582,6 +607,11 @@ def main(argv=None):
         help="override the auto-detected backend",
     )
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument(
+        "--layers",
+        help="JSON object of layers to record, overriding auto-detection. Used by "
+             "the parity test so both engines receive identical input.",
+    )
     p.set_defaults(func=cmd_patch)
 
     p = sub.add_parser("verify", help="check a patched image")

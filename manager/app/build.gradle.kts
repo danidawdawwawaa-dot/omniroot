@@ -5,15 +5,15 @@ plugins {
 }
 
 android {
-    namespace = "dev.omniroot.manager"
+    namespace = "dev.kernist.manager"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "dev.omniroot.manager"
+        applicationId = "dev.kernist.manager"
         minSdk = 30          // Android 11+: needed for the LKM / init_boot paths
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.4"
+        versionCode = 5
+        versionName = "0.5"
         resourceConfigurations += listOf("en")
     }
 

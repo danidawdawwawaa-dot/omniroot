@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""omnirootd - reference userspace daemon for omniroot.
+"""kernistd - reference userspace daemon for kernist.
 
 Not an Android binary: this is the reference implementation of the contract the
 real daemon must satisfy (ADR-001/002/003). It owns
@@ -11,17 +11,17 @@ real daemon must satisfy (ADR-001/002/003). It owns
 
 so the behaviour can be tested on a PC before any C is written.
 
-  omnirootd init [--root DIR]          create the state tree
-  omnirootd grant --pkg P --uid N [--profile JSON]
-  omnirootd revoke --pkg P
-  omnirootd grants
-  omnirootd module install <dir-or-zip>
-  omnirootd module list
-  omnirootd module enable|disable|remove <id>
-  omnirootd mount-plan                 what would be mounted where
-  omnirootd backend get|set <name>
-  omnirootd migrate <magisk|ksu|ap> --from DIR
-  omnirootd selftest
+  kernistd init [--root DIR]          create the state tree
+  kernistd grant --pkg P --uid N [--profile JSON]
+  kernistd revoke --pkg P
+  kernistd grants
+  kernistd module install <dir-or-zip>
+  kernistd module list
+  kernistd module enable|disable|remove <id>
+  kernistd mount-plan                 what would be mounted where
+  kernistd backend get|set <name>
+  kernistd migrate <magisk|ksu|ap> --from DIR
+  kernistd selftest
 """
 
 import argparse
@@ -38,8 +38,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import store  # noqa: E402  (module ecosystem: repos, updates, safety)
 import backends  # noqa: E402  (merged enforcement: layers, not a choice)
 import supervisor  # noqa: E402  (the three vendored daemons, started together)
+import engines  # noqa: E402  (one layer: superkey, hiding, ecosystem)
 
-DEFAULT_ROOT = os.environ.get("OMNIROOT_STATE", "/data/adb/omniroot")
+DEFAULT_ROOT = os.environ.get("KERNIST_STATE", "/data/adb/kernist")
 
 BACKENDS = ("app_profile", "kernelpatch", "userspace")
 
@@ -137,7 +138,7 @@ class State:
     # ---- grants
     def _con(self):
         if not os.path.exists(self.db()):
-            raise SystemExit("state not initialised: run `omnirootd init` first")
+            raise SystemExit("state not initialised: run `kernistd init` first")
         return sqlite3.connect(self.db())
 
     def grant(self, pkg, uid, profile=None):
@@ -224,7 +225,111 @@ class State:
                 desc["layers"][layer]["enforced"] = False
         desc["observed"] = {k: obs[k] for k in ("grants", "kernel", "mount")}
         desc["shared_module_store"] = obs["shared_module_store"]
+
+        # ADR-010: one layer, three engines. `layer`/`provider`/`domains` describe
+        # the Kernist layer itself; the fields above are kept because they are
+        # what the manager already parses and they are still true statements.
+        desc["layer"] = engines.describe(caps=self._engine_caps(obs))["domains"]
+        desc["engine_caps"] = self._engine_caps(obs)
+        desc["superkey"] = self.superkey().info()
+        desc["hiding"] = {
+            "profile": self.hide_profile(),
+            "denied": sorted(self.denied()),
+            "plan": engines.hide_plan(self.hide_profile(), self.denied()),
+        }
+        desc["ecosystem"] = engines.module_spec()
         return desc
+
+    def _engine_caps(self, obs):
+        """Which domains this device can actually enforce, from observed facts.
+
+        `mount` is only true when there is a real module store to mount over AND
+        we are root; claiming an enforced mount layer without root is the exact
+        lie ADR-002 exists to prevent.
+        """
+        return {
+            "grants": bool(obs["grants"]["installed"] or obs["grants"]["running"]),
+            "kernel": bool(obs["kernel"]["installed"] or obs["kernel"]["running"]),
+            "mount": bool(obs["shared_module_store"]) and os.geteuid() == 0,
+        }
+
+    # ------------------------------------------------------------ superkey
+
+    def superkey(self):
+        """The per-boot ephemeral key (ADR-004), created on first use."""
+        sk = getattr(self, "_superkey", None)
+        if sk is None:
+            sk = engines.Superkey(path=engines.default_path(self.root))
+            self._superkey = sk
+        return sk
+
+    def superkey_sign(self, body):
+        sk = self.superkey()
+        return {"body": body, "signature": sk.sign(body), "key_id": sk.key_id}
+
+    def superkey_verify(self, body, signature):
+        sk = self.superkey()
+        return {"body": body, "valid": sk.verify(body, signature), "key_id": sk.key_id}
+
+    def superkey_rotate(self):
+        key = self.superkey().rotate()
+        # Never print the key: the manager only needs to know it changed, and a
+        # rotated key must be re-fetched through the authenticated channel.
+        return {"rotated": True, "info": self.superkey().info(), "bytes": len(key)}
+
+    # -------------------------------------------------------------- hiding
+
+    def hide_profile(self):
+        try:
+            with open(self.p("hide.json")) as f:
+                prof = json.load(f).get("profile")
+            if prof in engines.HIDE_PROFILES:
+                return prof
+        except (OSError, ValueError):
+            pass
+        return engines.DEFAULT_HIDE_PROFILE
+
+    def denied(self):
+        """Packages on the denylist -- the set hiding is applied to."""
+        try:
+            with open(self.p("deny.json")) as f:
+                return set(json.load(f).get("packages", []))
+        except (OSError, ValueError):
+            return set()
+
+    def set_hide_profile(self, profile):
+        if profile not in engines.HIDE_PROFILES:
+            raise ValueError(
+                "unknown hide profile %r (have: %s)"
+                % (profile, ", ".join(sorted(engines.HIDE_PROFILES)))
+            )
+        self._write_json("hide.json", {"profile": profile})
+        return {
+            "profile": profile,
+            "plan": engines.hide_plan(profile, self.denied()),
+        }
+
+    def deny(self, pkg, on=True):
+        cur = self.denied()
+        if on:
+            cur.add(pkg)
+        else:
+            cur.discard(pkg)
+        self._write_json("deny.json", {"packages": sorted(cur)})
+        return {
+            "package": pkg,
+            "denied": on,
+            "packages": sorted(cur),
+            "plan": engines.hide_plan(self.hide_profile(), cur),
+        }
+
+    def _write_json(self, name, obj):
+        tmp = self.p(name) + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(obj, f, indent=2, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.p(name))
 
     def backend_set(self, name):
         """Record that a layer's provider is present.
@@ -280,7 +385,7 @@ class State:
         if os.path.isdir(src):
             src_dir = src
         elif zipfile.is_zipfile(src):
-            tmp = tempfile.mkdtemp(prefix="omniroot-mod-")
+            tmp = tempfile.mkdtemp(prefix="kernist-mod-")
             with zipfile.ZipFile(src) as z:
                 for n in z.namelist():
                     # refuse traversal
@@ -670,7 +775,7 @@ class State:
 
 
 def selftest():
-    tmp = tempfile.mkdtemp(prefix="omnirootd-selftest-")
+    tmp = tempfile.mkdtemp(prefix="kernistd-selftest-")
     ok = True
 
     def chk(name, cond):
@@ -854,7 +959,7 @@ def _raises(fn):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        prog="omnirootd",
+        prog="kernistd",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -917,6 +1022,18 @@ def main(argv=None):
     ev = sub.add_parser("events")
     ev.add_argument("--limit", type=int, default=50)
     ev.add_argument("--kind")
+
+    # ADR-010: the things no single upstream has, now that there is one layer.
+    sk = sub.add_parser("superkey")
+    sk.add_argument("action", choices=["info", "sign", "verify", "rotate"])
+    sk.add_argument("--body")
+    sk.add_argument("--signature")
+
+    hd = sub.add_parser("hide")
+    hd.add_argument("action", choices=["status", "profile", "deny", "allow", "list"])
+    hd.add_argument("arg", nargs="?")
+
+    sub.add_parser("ecosystem")
 
     a = ap.parse_args(argv)
     if a.cmd == "selftest":
@@ -1073,6 +1190,47 @@ def _run(ap, a):
         )
     elif a.cmd == "events":
         print(json.dumps(st.events(limit=a.limit, kind=a.kind), indent=2))
+    elif a.cmd == "superkey":
+        if a.action == "info":
+            print(json.dumps({"info": st.superkey().info()}, indent=2))
+        elif a.action == "rotate":
+            print(json.dumps(st.superkey_rotate(), indent=2))
+        elif a.action == "sign":
+            if a.body is None:
+                ap.error("superkey sign needs --body")
+            print(json.dumps(st.superkey_sign(a.body), indent=2))
+        else:
+            if a.body is None or a.signature is None:
+                ap.error("superkey verify needs --body and --signature")
+            print(json.dumps(st.superkey_verify(a.body, a.signature), indent=2))
+    elif a.cmd == "hide":
+        if a.action == "status":
+            print(
+                json.dumps(
+                    {
+                        "profile": st.hide_profile(),
+                        "denied": sorted(st.denied()),
+                        "plan": engines.hide_plan(st.hide_profile(), st.denied()),
+                    },
+                    indent=2,
+                )
+            )
+        elif a.action == "profile":
+            if not a.arg:
+                ap.error("hide profile needs a name: %s" % ", ".join(sorted(engines.HIDE_PROFILES)))
+            print(json.dumps(st.set_hide_profile(a.arg), indent=2))
+        elif a.action == "deny":
+            if not a.arg:
+                ap.error("hide deny needs a package")
+            print(json.dumps(st.deny(a.arg, True), indent=2))
+        elif a.action == "allow":
+            if not a.arg:
+                ap.error("hide allow needs a package")
+            print(json.dumps(st.deny(a.arg, False), indent=2))
+        else:
+            print(json.dumps(sorted(st.denied()), indent=2))
+    elif a.cmd == "ecosystem":
+        print(json.dumps(engines.module_spec(), indent=2))
     return 0
 
 

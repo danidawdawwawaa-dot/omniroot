@@ -33,8 +33,8 @@ sudo mkswap /swapfile && sudo swapon /swapfile
 ## Order of work
 
 1. `magiskboot unpack` a **real** `boot.img` from your device, then
-   `omniroot-patch inspect` it. These must agree on offsets; if they disagree,
+   `kernist-patch inspect` it. These must agree on offsets; if they disagree,
    the parser is wrong, not magiskboot.
-2. `omniroot-patch patch` + `magiskboot repack`, compare against a manual
+2. `kernist-patch patch` + `magiskboot repack`, compare against a manual
    magiskboot patch of the same image.
 3. Only after both agree: build `kernel/` for that device's KMI.

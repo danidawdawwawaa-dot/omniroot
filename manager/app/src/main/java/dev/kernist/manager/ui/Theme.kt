@@ -1,4 +1,4 @@
-package dev.omniroot.manager.ui
+package dev.kernist.manager.ui
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
@@ -79,7 +79,7 @@ fun modeColor(mode: String, dark: Boolean = false): Color = when (mode) {
 }
 
 @Composable
-fun OmnirootTheme(
+fun KernistTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit,
 ) {

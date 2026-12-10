@@ -1,4 +1,4 @@
-package dev.omniroot.manager.core
+package dev.kernist.manager.core
 
 import org.json.JSONArray
 import org.json.JSONObject
@@ -14,9 +14,9 @@ import java.util.TimeZone
 import java.util.zip.ZipFile
 
 /**
- * The omniroot state, implemented natively in the app.
+ * The kernist state, implemented natively in the app.
  *
- * Why this exists: `omnirootd` speaks a JSON CLI over a root shell, and this
+ * Why this exists: `kernistd` speaks a JSON CLI over a root shell, and this
  * app used to shell out to it. That is right on a rooted device, but on a stock
  * phone the binary simply is not there — so every screen failed and the app
  * looked broken. This class implements the same commands against app-private
@@ -24,7 +24,7 @@ import java.util.zip.ZipFile
  * activity log all genuinely work with no root and no daemon.
  *
  * It emits **the same JSON the daemon emits**, field for field, because
- * [OmnirootClient] parses both through one code path and
+ * [KernistClient] parses both through one code path and
  * `scripts/check-contract.py` tests that shape. That is deliberate: an app that
  * behaves differently depending on whether root is present would be two apps.
  *
@@ -34,6 +34,15 @@ import java.util.zip.ZipFile
  * says so rather than pretending.
  */
 class LocalState(private val root: File) {
+
+    /**
+     * Where this engine keeps its state.
+     *
+     * The client must stage files here, not under the daemon's `/data/adb/kernist`:
+     * that path is unwritable without root, so a write there fails with EACCES and
+     * the import appears to do nothing.
+     */
+    fun rootDir(): File = root
 
     init {
         ensureDirs()
@@ -48,6 +57,76 @@ class LocalState(private val root: File) {
     private val bootFile get() = File(root, "boot.json")
     private val eventsFile get() = File(root, "logs/events.jsonl")
     private val storeDir get() = File(root, "store")
+    private val hideFile get() = File(root, "hide.json")
+    private val denyFile get() = File(root, "deny.json")
+    private val superkeyFile get() = File(root, "superkey")
+    private val bootImgDir get() = File(root, "boot-images")
+
+    // ------------------------------------------------------------- superkey
+
+    private val superkey: Secure.Superkey by lazy { Secure.Superkey(superkeyFile) }
+
+    fun superkeyInfo(): JSONObject = JSONObject().put("info", superkey.info())
+
+    fun superkeySign(body: String): JSONObject = JSONObject()
+        .put("body", body)
+        .put("signature", superkey.sign(body))
+        .put("key_id", superkey.keyId)
+
+    fun superkeyVerify(body: String, sig: String?): JSONObject = JSONObject()
+        .put("body", body)
+        .put("valid", superkey.verify(body, sig))
+        .put("key_id", superkey.keyId)
+
+    fun superkeyRotate(): JSONObject {
+        val key = superkey.rotate()
+        // Never return the key itself: only that it changed.
+        return JSONObject()
+            .put("rotated", true)
+            .put("info", superkey.info())
+            .put("bytes", key.size)
+    }
+
+    // --------------------------------------------------------------- hiding
+
+    fun hideProfile(): String {
+        val p = readJson(hideFile).optString("profile", "")
+        return if (p in Secure.HIDE_PROFILES) p else Secure.DEFAULT_HIDE_PROFILE
+    }
+
+    fun denied(): List<String> {
+        val a = readJson(denyFile).optJSONArray("packages") ?: JSONArray()
+        return (0 until a.length()).mapNotNull { a.optString(it).ifBlank { null } }
+    }
+
+    fun hideStatus(): JSONObject = JSONObject()
+        .put("profile", hideProfile())
+        .put("denied", JSONArray(denied().sorted()))
+        .put("plan", Secure.hidePlan(hideProfile(), denied()))
+
+    fun setHideProfile(profile: String): JSONObject {
+        val plan = Secure.hidePlan(profile, denied()) // validates before writing
+        writeJson(hideFile, JSONObject().put("profile", profile))
+        event("hide", "profile" to profile)
+        return JSONObject().put("profile", profile).put("plan", plan)
+    }
+
+    fun setDenied(pkg: String, on: Boolean): JSONObject {
+        if (pkg.isBlank()) throw IllegalArgumentException("package name is empty")
+        val cur = denied().toMutableSet()
+        if (on) cur.add(pkg.trim()) else cur.remove(pkg.trim())
+        writeJson(denyFile, JSONObject().put("packages", JSONArray(cur.sorted())))
+        event("hide", "pkg" to pkg.trim(), "denied" to on)
+        return JSONObject()
+            .put("package", pkg.trim())
+            .put("denied", on)
+            .put("packages", JSONArray(cur.sorted()))
+            .put("plan", Secure.hidePlan(hideProfile(), cur))
+    }
+
+    // ------------------------------------------------------------ ecosystem
+
+    fun ecosystemJson(): String = Secure.moduleSpec().toString(2)
 
     private fun ensureDirs() {
         modulesDir.mkdirs()
@@ -125,7 +204,7 @@ class LocalState(private val root: File) {
 
     // ------------------------------------------------------------------ stack
     //
-    // Mirrors userspace/omnirootd/backends.py exactly (ADR-008): a device has up
+    // Mirrors userspace/kernistd/backends.py exactly (ADR-008): a device has up
     // to three *layers*, and the single string `backend get` prints is the
     // composition mode. It is duplicated in Kotlin on purpose -- on a stock phone
     // there is no python3 to shell out to, and an app that reports a different
@@ -156,7 +235,7 @@ class LocalState(private val root: File) {
             layers.put("kernel", JSONObject().put("provider", "apatch").put("enforced", true))
         }
         if (p["userspace"] == true) {
-            layers.put("mount", JSONObject().put("provider", "omniroot").put("enforced", false))
+            layers.put("mount", JSONObject().put("provider", "kernist").put("enforced", false))
         }
         val order = listOf("grants", "kernel", "mount")
         val active = order.filter { layers.has(it) }
@@ -192,7 +271,7 @@ class LocalState(private val root: File) {
         if (active.isEmpty()) return "no layers"
         val label = mapOf(
             "ksu" to "KernelSU", "apatch" to "APatch",
-            "magisk" to "Magisk", "omniroot" to "omniroot",
+            "magisk" to "Magisk", "kernist" to "kernist",
         )
         return active.joinToString(" + ") { name ->
             val prov = layers.optJSONObject(name)?.optString("provider") ?: "?"
@@ -512,7 +591,7 @@ class LocalState(private val root: File) {
      * The app runs as an ordinary uid, so it cannot read /data/adb at all on a
      * locked device and cannot tell "installed" from "not installed". It
      * therefore reports what it can actually prove: nothing installed, nothing
-     * running. The daemon (`omnirootd daemons`) gives the real answer when it is
+     * running. The daemon (`kernistd daemons`) gives the real answer when it is
      * present; this is the honest no-root fallback, not a fabrication.
      */
     fun daemonsJson(): String {
@@ -538,7 +617,7 @@ class LocalState(private val root: File) {
         layers.put("shared_module_store", modulesDir.isDirectory)
         layers.put(
             "note",
-            "the app cannot read /data/adb without root; install omnirootd for the real state",
+            "the app cannot read /data/adb without root; install kernistd for the real state",
         )
         return layers.toString(2)
     }
@@ -588,7 +667,7 @@ class LocalState(private val root: File) {
                 .put("updates", updates).put("errors", errors),
         )
         event("repo_refresh", "entries" to available.length())
-        // Same key names as `omnirootd repo refresh`: repos / available / updates / errors.
+        // Same key names as `kernistd repo refresh`: repos / available / updates / errors.
         return JSONObject()
             .put("repos", seen)
             .put("available", available)
@@ -600,7 +679,7 @@ class LocalState(private val root: File) {
 
     // ------------------------------------------------------------------ CLI shim
     //
-    // [OmnirootClient] builds argument vectors like ["module","list"] and hands
+    // [KernistClient] builds argument vectors like ["module","list"] and hands
     // them to the daemon. When the daemon cannot start, it hands the *same*
     // vector here, so there is exactly one place that knows the command grammar
     // and one place that parses the reply. Anything not implemented throws --
@@ -715,6 +794,66 @@ class LocalState(private val root: File) {
                 val limit = (flag(args, "--limit") ?: "50").toIntOrNull() ?: 50
                 eventsJson(limit, flag(args, "--kind"))
             }
+            "superkey" -> when (action) {
+                "info" -> superkeyInfo().toString(2)
+                "sign" -> {
+                    val body = flag(args, "--body")
+                        ?: throw IllegalArgumentException("superkey sign needs --body")
+                    superkeySign(body).toString(2)
+                }
+                "verify" -> {
+                    val body = flag(args, "--body")
+                        ?: throw IllegalArgumentException("superkey verify needs --body")
+                    superkeyVerify(body, flag(args, "--signature")).toString(2)
+                }
+                "rotate" -> superkeyRotate().toString(2)
+                else -> throw IllegalArgumentException("superkey $action")
+            }
+            "hide" -> when (action) {
+                "status" -> hideStatus().toString(2)
+                "list" -> JSONArray(denied().sorted()).toString(2)
+                "profile" -> {
+                    val p = args.getOrNull(2)
+                        ?: throw IllegalArgumentException("hide profile needs a name")
+                    setHideProfile(p).toString(2)
+                }
+                "deny" -> {
+                    val pkg = args.getOrNull(2)
+                        ?: throw IllegalArgumentException("hide deny needs a package")
+                    setDenied(pkg, true).toString(2)
+                }
+                "allow" -> {
+                    val pkg = args.getOrNull(2)
+                        ?: throw IllegalArgumentException("hide allow needs a package")
+                    setDenied(pkg, false).toString(2)
+                }
+                else -> throw IllegalArgumentException("hide $action")
+            }
+            "ecosystem" -> ecosystemJson()
+            "boot-image" -> when (action) {
+                "list" -> listBootImages()
+                "inspect" -> {
+                    val f = args.getOrNull(2)
+                        ?: throw IllegalArgumentException("boot-image inspect needs a path")
+                    bootImageInspect(File(f)).toString(2)
+                }
+                "plan" -> {
+                    val f = args.getOrNull(2)
+                        ?: throw IllegalArgumentException("boot-image plan needs a path")
+                    bootImagePlan(File(f)).toString(2)
+                }
+                "patch" -> {
+                    val f = args.getOrNull(2)
+                        ?: throw IllegalArgumentException("boot-image patch needs a path")
+                    bootImagePatch(File(f)).toString(2)
+                }
+                "verify" -> {
+                    val f = args.getOrNull(2)
+                        ?: throw IllegalArgumentException("boot-image verify needs a path")
+                    bootImageVerify(File(f)).toString(2)
+                }
+                else -> throw IllegalArgumentException("boot-image $action")
+            }
             "migrate" -> JSONObject()
                 .put("flavour", action ?: "?")
                 .put("from", flag(args, "--from") ?: "")
@@ -723,6 +862,144 @@ class LocalState(private val root: File) {
                 .put("skipped", JSONArray("built-in engine cannot read another root manager's database"))
                 .toString(2)
             else -> throw IllegalArgumentException("command '$cmd' is not implemented by the built-in engine")
+        }
+    }
+
+    // ----------------------------------------------------------- boot image
+
+    /** Images the user has staged for inspection, newest first. */
+    fun listBootImages(): String {
+        val files = runCatching {
+            bootImgDir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }
+        }.getOrNull() ?: emptyList()
+        val arr = JSONArray()
+        for (f in files) {
+            arr.put(
+                JSONObject()
+                    .put("name", f.name)
+                    .put("path", f.absolutePath)
+                    .put("size", f.length())
+                    .put("staged", f.lastModified() / 1000),
+            )
+        }
+        return arr.toString(2)
+    }
+
+    /**
+     * Read a boot image's headers without modification.
+     *
+     * Every failure here is a real answer, not an exception to swallow: "this is
+     * a vendor_boot image" is exactly what the user needs to hear.
+     */
+    fun bootImageInspect(file: File): JSONObject {
+        if (!file.isFile) {
+            throw IllegalArgumentException("no such file: ${file.path}")
+        }
+        return runCatching {
+            val img = BootImage.parse(file)
+            JSONObject()
+                .put("path", file.absolutePath)
+                .put("ok", true)
+                .put("describe", JSONObject(img.describe()))
+                .put("checksum_ok", BootImage.checksumOk(img))
+        }.getOrElse { e ->
+            JSONObject()
+                .put("path", file.absolutePath)
+                .put("ok", false)
+                .put("reason", e.message ?: "unreadable image")
+        }
+    }
+
+    fun bootImagePlan(file: File): JSONObject {
+        val img = try {
+            BootImage.parse(file)
+        } catch (e: Exception) {
+            throw IllegalArgumentException(e.message ?: "unreadable image")
+        }
+        val layerDesc = compose()
+        val layers = linkedMapOf<String, Any>()
+        val active = layerDesc.optJSONArray("active") ?: JSONArray()
+        for (i in 0 until active.length()) {
+            val name = active.optString(i)
+            val prov = layerDesc.optJSONObject("layers")
+                ?.optJSONObject(name)?.optString("provider", "kernist") ?: "kernist"
+            layers[name] = mapOf("provider" to prov, "enforced" to true)
+        }
+        val plan = BootImage.plan(img, backendGet(), layers)
+        return JSONObject()
+            .put("path", file.absolutePath)
+            .put("ok", plan.ok)
+            .put("refuse", plan.refuse ?: JSONObject.NULL)
+            .put("add", JSONArray(plan.add))
+            .put("replace", JSONArray(plan.replace))
+            .put("backend", plan.backend)
+            .put("layers", JSONObject(plan.layers as Map<*, *>))
+            .put("describe", JSONObject(img.describe()))
+    }
+
+    /**
+     * Patch into `boot-images/patched-*.img`, never over the input.
+     *
+     * Overwriting a boot image in place is how people lose recovery images. The
+     * original stays exactly as it was; the output is separate and verifiable.
+     */
+    fun bootImagePatch(file: File): JSONObject {
+        val img = try {
+            BootImage.parse(file)
+        } catch (e: Exception) {
+            throw IllegalArgumentException(e.message ?: "unreadable image")
+        }
+        val layerDesc = compose()
+        val layers = linkedMapOf<String, Any>()
+        val active = layerDesc.optJSONArray("active") ?: JSONArray()
+        val described = layerDesc.optJSONObject("layers") ?: JSONObject()
+        for (i in 0 until active.length()) {
+            val name = active.optString(i)
+            // Record what compose() actually concluded. It used to write
+            // `enforced = true` for every active layer, so a ramdisk could claim
+            // systemless mounts were enforced on a device where compose() had
+            // just reported `enforced = false` because nothing can be mounted.
+            // The image then disagreed with the Status screen.
+            val entry = described.optJSONObject(name)
+            layers[name] = mapOf(
+                "provider" to (entry?.optString("provider") ?: "kernist"),
+                "enforced" to (entry?.optBoolean("enforced") ?: false),
+            )
+        }
+        val patched = BootImage.patch(img, backendGet(), layers)
+        bootImgDir.mkdirs()
+        val out = File(bootImgDir, "patched-" + file.name)
+        out.writeBytes(patched)
+        val found = BootImage.verify(patched)
+        event("boot-image", "action" to "patch", "src" to file.name, "out" to out.name)
+        return JSONObject()
+            .put("ok", true)
+            .put("src", file.absolutePath)
+            .put("out", out.absolutePath)
+            .put("in_size", file.length())
+            .put("out_size", out.length().toLong())
+            .put("sha256", sha256Of(patched))
+            .put("hook_entries", JSONArray(found))
+            .put("verified", found.size == 3)
+    }
+
+    fun bootImageVerify(file: File): JSONObject {
+        if (!file.isFile) throw IllegalArgumentException("no such file: ${file.path}")
+        val raw = file.readBytes()
+        return runCatching {
+            val img = BootImage.parse(raw)
+            val found = BootImage.verify(raw)
+            JSONObject()
+                .put("path", file.absolutePath)
+                .put("ok", found.size == 3)
+                .put("hook_entries", JSONArray(found))
+                .put("checksum_ok", BootImage.checksumOk(img))
+                .put("sha256", sha256Of(raw))
+        }.getOrElse { e ->
+            JSONObject()
+                .put("path", file.absolutePath)
+                .put("ok", false)
+                .put("reason", e.message ?: "unreadable image")
         }
     }
 
@@ -846,7 +1123,7 @@ class LocalState(private val root: File) {
                 }
         }
         event("store_update_all", "updated" to updated.length(), "failed" to failed.length())
-        // Same keys as `omnirootd store update-all`: updated / skipped / failed.
+        // Same keys as `kernistd store update-all`: updated / skipped / failed.
         return JSONObject().put("updated", updated).put("skipped", skipped).put("failed", failed)
     }
 
@@ -903,7 +1180,7 @@ class LocalState(private val root: File) {
                 connectTimeout = 15000
                 readTimeout = 30000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "omniroot-manager/0.2")
+                setRequestProperty("User-Agent", "kernist-manager/0.2")
             }
             val code = conn.responseCode
             if (code !in 200..299) throw IOException("HTTP $code from $url")

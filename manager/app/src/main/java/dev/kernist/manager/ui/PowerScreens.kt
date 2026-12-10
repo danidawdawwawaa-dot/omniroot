@@ -1,0 +1,694 @@
+package dev.kernist.manager.ui
+
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import dev.kernist.manager.KernistClient
+import dev.kernist.manager.core.Secure
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * The per-boot superkey (ADR-004).
+ *
+ * This screen is a *demonstration* of the real thing rather than a settings page:
+ * the point of an ephemeral key is that it authorises a request body, so the
+ * honest UI is "sign this, then try to verify a different body and watch it
+ * fail". A screen that only showed a boolean would not prove anything.
+ */
+@Composable
+fun SuperkeyScreen(
+    client: KernistClient,
+    onMessage: (UiMessage) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var info by remember { mutableStateOf<KernistClient.SuperkeyInfo?>(null) }
+    var body by remember { mutableStateOf("grant:com.example.app:10123") }
+    var signature by remember { mutableStateOf("") }
+    var checkBody by remember { mutableStateOf("grant:com.evil.app:10123") }
+    var verdict by remember { mutableStateOf<Boolean?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    suspend fun reload() {
+        runCatching { info = client.superkeyInfo() }
+            .onFailure { onMessage(UiMessage(it.message ?: "superkey unavailable", true)) }
+    }
+
+    LaunchedEffect(Unit) { reload() }
+
+    Column(
+        modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader("Per-boot secret")
+                Text(
+                    "APatch's superkey, done the way it should be: a secret generated " +
+                        "once per boot, held in memory, never typed and never written " +
+                        "to anything a backup can read. Reaching the daemon socket is " +
+                        "not enough to authorise a privileged request — you also need " +
+                        "this.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                val i = info
+                if (i == null) {
+                    Text(
+                        "Reading the key state…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    DetailRow("Algorithm", i.algorithm, mono = true)
+                    DetailRow("Key size", "${i.bytes} bytes", mono = true)
+                    DetailRow("Key id", i.keyId, mono = true)
+                    DetailRow("Lives in", i.location, mono = true)
+                    DetailRow("Rotates", i.rotates)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Chip(
+                            if (i.persisted) "persisted" else "not persisted",
+                            color = if (i.persisted) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.tertiary
+                            },
+                        )
+                        Chip("hmac-sha256")
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            busy = true
+                            runCatching { info = client.superkeyRotate() }
+                                .onSuccess {
+                                    signature = ""
+                                    verdict = null
+                                    onMessage(UiMessage("Key rotated — old signatures are dead"))
+                                }
+                                .onFailure { onMessage(UiMessage(it.message ?: "rotate failed", true)) }
+                            busy = false
+                        }
+                    },
+                    enabled = !busy,
+                ) { Text("Rotate now") }
+                Text(
+                    "Rotating is what the next boot does anyway. Every signature made " +
+                        "before a rotation stops verifying.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader("Sign a request")
+                OutlinedTextField(
+                    value = body,
+                    onValueChange = { body = it },
+                    label = { Text("Request body") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = {
+                        scope.launch {
+                            busy = true
+                            runCatching {
+                                signature = client.superkeySign(body)
+                                verdict = null
+                            }.onFailure { onMessage(UiMessage(it.message ?: "sign failed", true)) }
+                            busy = false
+                        }
+                    },
+                    enabled = !busy && body.isNotBlank(),
+                ) { Text("Sign") }
+                if (signature.isNotBlank()) {
+                    Text("Signature", style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        signature,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+        }
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader("Verify")
+                Text(
+                    "Change the request body but keep the signature. A signature that " +
+                        "still verified would mean the key authorises nothing.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = checkBody,
+                    onValueChange = { checkBody = it },
+                    label = { Text("Body to check against the signature") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                busy = true
+                                runCatching { verdict = client.superkeyVerify(checkBody, signature) }
+                                    .onFailure { onMessage(UiMessage(it.message ?: "verify failed", true)) }
+                                busy = false
+                            }
+                        },
+                        enabled = !busy && signature.isNotBlank(),
+                    ) { Text("Check") }
+                    OutlinedButton(
+                        onClick = {
+                            checkBody = body
+                            verdict = null
+                        },
+                        enabled = signature.isNotBlank(),
+                    ) { Text("Use the signed body") }
+                }
+                val v = verdict
+                if (v != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            if (v) OmniIcons.Ok else OmniIcons.Fail,
+                            contentDescription = null,
+                            tint = if (v) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.error,
+                        )
+                        Text(
+                            if (v) "Valid — this body is authorised" else "Rejected — signature does not match",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Hiding, as one policy evaluated in one place.
+ *
+ * KernelSU's denylist semantics are the default because users already understand
+ * them, but the checklist is per-vector on purpose: a profile that covers three
+ * of six vectors should look incomplete, not "hidden".
+ */
+@Composable
+fun HidingScreen(
+    client: KernistClient,
+    onMessage: (UiMessage) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var plan by remember { mutableStateOf<KernistClient.HidePlan?>(null) }
+    var vectors by remember { mutableStateOf<List<Pair<String, Boolean>>>(emptyList()) }
+    var denied by remember { mutableStateOf<List<String>>(emptyList()) }
+    var newPkg by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    suspend fun reload() {
+        runCatching {
+            plan = client.hideStatus()
+            vectors = client.hideVectors()
+            denied = client.deniedPackages()
+        }.onFailure { onMessage(UiMessage(it.message ?: "hiding unavailable", true)) }
+    }
+
+    LaunchedEffect(Unit) { reload() }
+
+    Column(
+        modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader("Profile")
+                Text(
+                    "magiskhide, Zygisk DenyList and KernelSU's umount all hide a " +
+                        "different subset. Here the vectors are one checklist, applied " +
+                        "together, so no layer leaks what another covered.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                val current = plan?.profile ?: Secure.DEFAULT_HIDE_PROFILE
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    for (p in Secure.HIDE_PROFILES.keys) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = current == p,
+                                onClick = {
+                                    scope.launch {
+                                        busy = true
+                                        runCatching { client.setHideProfile(p) }
+                                            .onSuccess {
+                                                onMessage(UiMessage("Hiding profile: $p"))
+                                                reload()
+                                            }
+                                            .onFailure { onMessage(UiMessage(it.message ?: "failed", true)) }
+                                        busy = false
+                                    }
+                                },
+                                enabled = !busy,
+                            )
+                            Column {
+                                Text(p, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "${Secure.HIDE_PROFILES[p]?.size ?: 0} of ${Secure.HIDE_VECTORS.size} vectors",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader("What is actually covered")
+                for ((name, covered) in vectors) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            if (covered) OmniIcons.Ok else OmniIcons.Warn,
+                            contentDescription = null,
+                            tint = if (covered) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
+                        Column {
+                            Text(
+                                name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            Text(
+                                Secure.HIDE_VECTORS[name] ?: "",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                val p = plan
+                if (p != null) {
+                    Text(
+                        if (p.enforcing) {
+                            "Enforcing on ${p.denied.size} app(s)."
+                        } else {
+                            "Nothing is denied yet, so nothing is hidden — a profile " +
+                                "without targets is a setting, not enforcement."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (p.enforcing) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.tertiary,
+                    )
+                }
+            }
+        }
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader("Denylist (${denied.size})")
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = newPkg,
+                        onValueChange = { newPkg = it },
+                        label = { Text("Package name") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                busy = true
+                                runCatching { client.deny(newPkg.trim(), true) }
+                                    .onSuccess {
+                                        newPkg = ""
+                                        reload()
+                                    }
+                                    .onFailure { onMessage(UiMessage(it.message ?: "failed", true)) }
+                                busy = false
+                            }
+                        },
+                        enabled = !busy && newPkg.isNotBlank(),
+                    ) { Text("Deny") }
+                }
+                if (denied.isEmpty()) {
+                    EmptyState(
+                        "No apps denied",
+                        "Add a package to see this device as clean to it.",
+                        OmniIcons.Apps,
+                    )
+                } else {
+                    for (pkg in denied) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                pkg,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = {
+                                    scope.launch {
+                                        runCatching { client.deny(pkg, false) }
+                                            .onSuccess { reload() }
+                                            .onFailure { onMessage(UiMessage(it.message ?: "failed", true)) }
+                                    }
+                                },
+                            ) { Text("Allow") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Boot image patcher.
+ *
+ * The flow is deliberately inspect → plan → patch → verify, with the output a
+ * separate file. Flashing a boot image is the one operation that can leave a
+ * device unbootable, so nothing here writes over the input.
+ */
+@Composable
+fun BootImageScreen(
+    client: KernistClient,
+    onMessage: (UiMessage) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var staged by remember { mutableStateOf<List<KernistClient.StagedImage>>(emptyList()) }
+    var info by remember { mutableStateOf<KernistClient.BootImageInfo?>(null) }
+    var plan by remember { mutableStateOf<KernistClient.BootPatchPlan?>(null) }
+    var result by remember { mutableStateOf<KernistClient.BootPatchResult?>(null) }
+    var verify by remember { mutableStateOf<KernistClient.BootVerify?>(null) }
+    var selected by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    suspend fun reload() {
+        runCatching { staged = client.stagedImages() }
+            .onFailure { onMessage(UiMessage(it.message ?: "cannot list images", true)) }
+    }
+
+    /**
+     * Pick a boot image from anywhere the system can read.
+     *
+     * Copying it into the app's private storage is not optional: the picker hands
+     * back a `content://` URI that is only valid for as long as the grant lasts,
+     * and the patcher needs random access to the whole file afterwards.
+     */
+    val picker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            busy = true
+            runCatching {
+                val name = withContext(Dispatchers.IO) {
+                    val resolver = context.contentResolver
+                    val display = resolver.query(uri, null, null, null, null)?.use { c ->
+                        val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+                    }
+                    val safe = (display ?: "boot.img").replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    val input = resolver.openInputStream(uri)
+                        ?: throw java.io.IOException("cannot open the picked file")
+                    client.stageImage(input, safe)
+                    safe
+                }
+                reload()
+                onMessage(UiMessage("Staged $name"))
+            }.onFailure { onMessage(UiMessage(it.message ?: "could not import", true)) }
+            busy = false
+        }
+    }
+
+    LaunchedEffect(Unit) { reload() }
+
+    fun inspect(path: String) {
+        scope.launch {
+            busy = true
+            selected = path
+            plan = null
+            result = null
+            verify = null
+            runCatching { info = client.bootImageInspect(path) }
+                .onFailure { onMessage(UiMessage(it.message ?: "inspect failed", true)) }
+            busy = false
+        }
+    }
+
+    Column(
+        modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader("Boot images")
+                Text(
+                    "Drop a boot.img into the app's boot-images folder (or stage it " +
+                        "with adb) and inspect it here. Patch never writes over the " +
+                        "original — the output is a new file you flash yourself.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            picker.launch(
+                                arrayOf(
+                                    "application/octet-stream",
+                                    "application/x-raw-disk-image",
+                                    "*/*",
+                                ),
+                            )
+                        },
+                        enabled = !busy,
+                    ) { Text("Import boot image") }
+                    TextButton(onClick = { scope.launch { reload() } }) { Text("Refresh") }
+                }
+                if (staged.isEmpty()) {
+                    EmptyState(
+                        "No images staged",
+                        "Import one with the button above — it is copied into app " +
+                            "storage (" + client.stagingDirLabel() + ") so the " +
+                            "patcher can read it.",
+                        OmniIcons.Build,
+                    )
+                } else {
+                    for (s in staged) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(s.name, style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "${s.size} bytes",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            TextButton(
+                                onClick = { inspect(s.path) },
+                                enabled = !busy,
+                            ) { Text(if (selected == s.path) "Inspected" else "Inspect") }
+                        }
+                    }
+                }
+            }
+        }
+
+        val i = info
+        if (i != null) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionHeader("Image")
+                    if (!i.ok) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                OmniIcons.Fail,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                            Text(
+                                i.reason ?: "not a boot image",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    } else {
+                        DetailRow("Header", "v${i.headerVersion}")
+                        DetailRow("Page size", "${i.pageSize}", mono = true)
+                        DetailRow("Kernel", i.kernelKind, mono = true)
+                        DetailRow("Ramdisk", i.ramdiskKind, mono = true)
+                        DetailRow("Checksum", if (i.checksumOk) "valid" else "mismatch")
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Chip(
+                                if (i.repackable) "patchable" else "needs magiskboot",
+                                color = if (i.repackable) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.tertiary,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        busy = true
+                                        runCatching { plan = client.bootImagePlan(i.path) }
+                                            .onFailure { onMessage(UiMessage(it.message ?: "plan failed", true)) }
+                                        busy = false
+                                    }
+                                },
+                                enabled = !busy,
+                            ) { Text("Plan") }
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        busy = true
+                                        runCatching { client.bootImagePatch(i.path) }
+                                            .onSuccess { patch ->
+                                                result = patch
+                                                val v = runCatching {
+                                                    client.bootImageVerify(patch.out)
+                                                }.getOrNull()
+                                                verify = v
+                                                onMessage(
+                                                    UiMessage(
+                                                        if (v?.ok == true) "Patched and verified"
+                                                        else "Patched, but verification found no hooks",
+                                                        v?.ok != true,
+                                                    ),
+                                                )
+                                            }
+                                            .onFailure { onMessage(UiMessage(it.message ?: "patch failed", true)) }
+                                        busy = false
+                                    }
+                                },
+                                enabled = !busy && i.repackable,
+                            ) { Text("Patch") }
+                        }
+                    }
+                }
+            }
+        }
+
+        val p = plan
+        if (p != null) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SectionHeader("Plan")
+                    if (!p.ok) {
+                        Text(
+                            p.refuse ?: "cannot patch this image",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    } else {
+                        DetailRow("Backend", p.backend, mono = true)
+                        DetailRow("Add", if (p.add.isEmpty()) "—" else p.add.joinToString(", "), mono = true)
+                        DetailRow(
+                            "Replace",
+                            if (p.replace.isEmpty()) "—" else p.replace.joinToString(", "),
+                            mono = true,
+                        )
+                    }
+                }
+            }
+        }
+
+        val r = result
+        if (r != null) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SectionHeader("Result")
+                    DetailRow("Output", r.out.substringAfterLast('/'), mono = true)
+                    DetailRow("Size", "${r.outSize} bytes", mono = true)
+                    DetailRow("SHA-256", r.sha256.take(24) + "…", mono = true)
+                    DetailRow("Hooks", r.hookEntries.size.toString())
+                    val v = verify
+                    if (v != null) {
+                        DetailRow("Verified", if (v.ok) "yes" else (v.reason ?: "no"))
+                        DetailRow("Checksum", if (v.checksumOk) "valid" else "mismatch")
+                    }
+                    Text(
+                        "Flash the output from a computer you can recover with:\n" +
+                            "fastboot flash boot <file>\n" +
+                            "Keep the unpatched original — it is your way back.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}

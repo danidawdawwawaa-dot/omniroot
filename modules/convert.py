@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""convert.py - brings a module from any of the three upstreams onto omniroot.
+"""convert.py - brings a module from any of the three upstreams onto kernist.
 
 There is no format change for the common case: all three share Magisk's module
 contract. What differs, and what this fixes, is
 
   * mount expectations  - KernelSU/APatch modules often assume a metamodule will
-    do the mounting; omniroot mounts itself, so we record the need explicitly
-  * Zygisk dependencies - non-Magisk modules require ReZygisk/NeoZygisk; omniroot
+    do the mounting; kernist mounts itself, so we record the need explicitly
+  * Zygisk dependencies - non-Magisk modules require ReZygisk/NeoZygisk; kernist
     has Zygisk in core, so a hard dependency on a Zygisk module is downgraded
   * KPM payloads        - APatch KPMs move to the kpm/ slot with a manifest
   * sepolicy            - APatch/KS modules may ship sepolicy.rule that assumed
-    magiskpolicy; omniroot ships a policy compiler shim of the same name
+    magiskpolicy; kernist ships a policy compiler shim of the same name
 
   convert.py <module-dir> -o <out-dir> [--check]
   convert.py --selftest
 
-Output is a module directory that `omnirootd module install` accepts, plus
-omniroot.module.json describing what was changed and what it now requires.
+Output is a module directory that `kernistd module install` accepts, plus
+kernist.module.json describing what was changed and what it now requires.
 """
 
 import argparse
@@ -89,7 +89,7 @@ def convert(src, out, check_only=False):
         requires.append("mount:" + ",".join(mount_points))
         if source in ("kernelsu", "apatch", "apatch-kpm"):
             changes.append(
-                "mount expectations: %s module assumed a metamodule; omniroot mounts "
+                "mount expectations: %s module assumed a metamodule; kernist mounts "
                 "in-core (ADR-002), no meta-overlayfs/Mountify needed" % source
             )
 
@@ -114,7 +114,7 @@ def convert(src, out, check_only=False):
     if zygisk_mods:
         requires.append("zygisk")
         changes.append(
-            "zygisk: %d reference(s) found; omniroot provides Zygisk in core (ADR-005) "
+            "zygisk: %d reference(s) found; kernist provides Zygisk in core (ADR-005) "
             "so the external Zygisk module is no longer a hard prerequisite"
             % len(zygisk_mods)
         )
@@ -134,7 +134,7 @@ def convert(src, out, check_only=False):
     if "sepolicy.rule" in files:
         requires.append("sepolicy-compiler")
         changes.append(
-            "sepolicy: sepolicy.rule kept verbatim; omniroot ships a "
+            "sepolicy: sepolicy.rule kept verbatim; kernist ships a "
             "magiskpolicy-compatible compiler"
         )
 
@@ -156,7 +156,7 @@ def convert(src, out, check_only=False):
         "original_props": props,
         "requires": requires,
         "changes": changes,
-        "omniroot_min": "0.1",
+        "kernist_min": "0.1",
     }
 
     if check_only:
@@ -165,14 +165,14 @@ def convert(src, out, check_only=False):
     if os.path.exists(out):
         shutil.rmtree(out)
     shutil.copytree(src, out)
-    with open(os.path.join(out, "omniroot.module.json"), "w") as f:
+    with open(os.path.join(out, "kernist.module.json"), "w") as f:
         json.dump(manifest, f, indent=2)
     # normalise module.prop (keep everything, ensure id/name/version)
     with open(os.path.join(out, "module.prop"), "w") as f:
         for k in ("id", "name", "version", "versionCode", "author", "description"):
             if k in props:
                 f.write("%s=%s\n" % (k, props[k]))
-        f.write("omniroot=1\n")
+        f.write("kernist=1\n")
     return manifest, out
 
 
@@ -180,7 +180,7 @@ def convert(src, out, check_only=False):
 
 
 def selftest():
-    tmp = tempfile.mkdtemp(prefix="omniroot-conv-")
+    tmp = tempfile.mkdtemp(prefix="kernist-conv-")
     ok = True
 
     def chk(name, cond):
@@ -212,11 +212,11 @@ def selftest():
     chk("magisk module: scripts recorded", "scripts:service.sh" in m["requires"])
     chk(
         "magisk module: manifest written",
-        os.path.exists(os.path.join(out, "omniroot.module.json")),
+        os.path.exists(os.path.join(out, "kernist.module.json")),
     )
     chk(
-        "magisk module: module.prop normalised with omniroot=1",
-        "omniroot=1" in open(os.path.join(out, "module.prop")).read(),
+        "magisk module: module.prop normalised with kernist=1",
+        "kernist=1" in open(os.path.join(out, "module.prop")).read(),
     )
 
     # kernelsu-ish module that mounts system

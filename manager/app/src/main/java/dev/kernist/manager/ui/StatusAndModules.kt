@@ -1,4 +1,4 @@
-package dev.omniroot.manager.ui
+package dev.kernist.manager.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -29,9 +29,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import dev.omniroot.manager.OmnirootClient
-import dev.omniroot.manager.OmnirootClient.Caps
-import dev.omniroot.manager.OmnirootClient.Module
+import dev.kernist.manager.KernistClient
+import dev.kernist.manager.KernistClient.Caps
+import dev.kernist.manager.KernistClient.Module
 import kotlinx.coroutines.launch
 
 /** Snackbar-ish message surface shared by the screens. */
@@ -39,16 +39,16 @@ data class UiMessage(val text: String, val error: Boolean = false)
 
 @Composable
 fun StatusScreen(
-    client: OmnirootClient,
+    client: KernistClient,
     onMessage: (UiMessage) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var stack by remember { mutableStateOf(OmnirootClient.Stack.empty) }
+    var stack by remember { mutableStateOf(KernistClient.Stack.empty) }
     var caps by remember { mutableStateOf<Caps?>(null) }
-    var health by remember { mutableStateOf<OmnirootClient.Health?>(null) }
-    var daemons by remember { mutableStateOf<List<OmnirootClient.Daemon>>(emptyList()) }
+    var health by remember { mutableStateOf<KernistClient.Health?>(null) }
+    var daemons by remember { mutableStateOf<List<KernistClient.Daemon>>(emptyList()) }
     var plan by remember { mutableStateOf("") }
-    var boot by remember { mutableStateOf<OmnirootClient.BootStatus?>(null) }
+    var boot by remember { mutableStateOf<KernistClient.BootStatus?>(null) }
     var loading by remember { mutableStateOf(true) }
     var missing by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
@@ -64,10 +64,10 @@ fun StatusScreen(
             plan = client.mountPlan()
             boot = client.bootStatus()
         }.onFailure {
-            // DaemonMissing means omniroot is not on this device at all. Closing
+            // DaemonMissing means kernist is not on this device at all. Closing
             // the loop with an explicit screen is the difference between "the app
             // is broken" and "the app is fine, the daemon is not installed yet".
-            if (it is OmnirootClient.DaemonMissing) {
+            if (it is KernistClient.DaemonMissing) {
                 missing = it.message
             } else {
                 onMessage(UiMessage(it.message ?: "daemon unreachable", true))
@@ -89,9 +89,9 @@ fun StatusScreen(
                     containerColor = MaterialTheme.colorScheme.errorContainer,
                 )) {
                     Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("omniroot is not installed", style = MaterialTheme.typography.titleMedium)
+                        Text("kernist is not installed", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "The manager talks to the omnirootd daemon, and it is not on " +
+                            "The manager talks to the kernistd daemon, and it is not on " +
                                 "this device yet. Nothing is broken — there is no root " +
                                 "backend to talk to.",
                             style = MaterialTheme.typography.bodySmall,
@@ -109,8 +109,8 @@ fun StatusScreen(
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         SectionHeader("What to do")
                         Text(
-                            "1. Patch a boot image with omniroot-patch and flash it:\n" +
-                                "   ./patch/omniroot-patch.py patch boot.img -o patched.img\n" +
+                            "1. Patch a boot image with kernist-patch and flash it:\n" +
+                                "   ./patch/kernist-patch.py patch boot.img -o patched.img\n" +
                                 "2. Or install the userspace daemon where the app can reach it:\n" +
                                 "   " + client.binaryLabel() + "\n" +
                                 "3. Come back and pull to refresh.",
@@ -173,10 +173,10 @@ fun StatusScreen(
 
 @Composable
 private fun StackCard(
-    stack: OmnirootClient.Stack,
+    stack: KernistClient.Stack,
     caps: Caps?,
-    health: OmnirootClient.Health?,
-    daemons: List<OmnirootClient.Daemon>,
+    health: KernistClient.Health?,
+    daemons: List<KernistClient.Daemon>,
     loading: Boolean,
     onAddLayer: (String?) -> Unit,
 ) {
@@ -193,7 +193,7 @@ private fun StackCard(
 
             Text(
                 when (stack.mode) {
-                    "merged" -> "All three layers active — this is the whole point of omniroot."
+                    "merged" -> "All three layers active — this is the whole point of kernist."
                     "partial" -> "Some layers active. The stack works; it can do more."
                     "single" -> "One layer active."
                     else -> "No layers active."
@@ -206,7 +206,7 @@ private fun StackCard(
 
             // One row per layer, always all three, so the merge is legible even
             // when a layer is missing — absence is information here.
-            for (l in OmnirootClient.Layer.order) {
+            for (l in KernistClient.Layer.order) {
                 val active = stack.layers.firstOrNull { it.layer == l }
                 LayerRow(l, active, stack, daemons.firstOrNull { it.layer == l }, onAddLayer)
             }
@@ -246,10 +246,10 @@ private fun StackCard(
 /** One capability layer: what it is, who provides it, whether it is live. */
 @Composable
 private fun LayerRow(
-    layer: OmnirootClient.Layer,
-    active: OmnirootClient.ActiveLayer?,
-    stack: OmnirootClient.Stack,
-    daemon: OmnirootClient.Daemon?,
+    layer: KernistClient.Layer,
+    active: KernistClient.ActiveLayer?,
+    stack: KernistClient.Stack,
+    daemon: KernistClient.Daemon?,
     onAddLayer: (String?) -> Unit,
 ) {
     val color = active?.let { providerColor(it.provider.id) }
@@ -318,7 +318,7 @@ private fun LayerRow(
 
 @Composable
 private fun BootGuardCard(
-    boot: OmnirootClient.BootStatus?,
+    boot: KernistClient.BootStatus?,
     onMarkGood: () -> Unit,
 ) {
     Card(Modifier.fillMaxWidth()) {
@@ -356,7 +356,7 @@ private fun BootGuardCard(
 
 @Composable
 fun ModulesScreen(
-    client: OmnirootClient,
+    client: KernistClient,
     onMessage: (UiMessage) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -372,7 +372,7 @@ fun ModulesScreen(
 
     val list = mods
     if (list == null) {
-        EmptyState("Loading modules", "talking to omnirootd…", OmniIcons.Modules, modifier)
+        EmptyState("Loading modules", "talking to kernistd…", OmniIcons.Modules, modifier)
         return
     }
     if (list.isEmpty()) {

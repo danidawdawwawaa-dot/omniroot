@@ -1,27 +1,28 @@
-package dev.omniroot.manager
+package dev.kernist.manager
 
-import dev.omniroot.manager.core.LocalState
+import dev.kernist.manager.core.LocalState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import dev.kernist.manager.core.Secure
 import java.io.BufferedReader
 import java.io.IOException
 
 /**
- * Client for omnirootd — the seam between the app and the privilege backend
+ * Client for kernistd — the seam between the app and the privilege backend
  * (ADR-003). Everything the UI needs comes through here, and the JSON shapes
- * match what `omnirootd` actually emits (verified by scripts/test.sh).
+ * match what `kernistd` actually emits (verified by scripts/test.sh).
  *
  * To go native later, replace `exec()` with binder calls or the ioctls in
- * kernel/omniroot.h. No other file changes.
+ * kernel/kernist.h. No other file changes.
  */
-class OmnirootClient(
-    private val binary: String = "/data/adb/omniroot/omnirootd",
-    private val stateDir: String = "/data/adb/omniroot",
+class KernistClient(
+    private val binary: String = "/data/adb/kernist/kernistd",
+    private val stateDir: String = "/data/adb/kernist",
     /**
      * The built-in engine, used when [binary] cannot run (stock device, or the
-     * app installed before omniroot itself). Null means "daemon only".
+     * app installed before kernist itself). Null means "daemon only".
      */
     private val local: LocalState? = null,
 ) {
@@ -50,7 +51,7 @@ class OmnirootClient(
         Mount(
             "mount", "Filesystem",
             "Systemless module mounts — overlayfs, or bind where the kernel lacks it",
-            Provider.Omniroot,
+            Provider.Kernist,
         );
 
         companion object {
@@ -65,7 +66,7 @@ class OmnirootClient(
         Ksu("ksu", "KernelSU"),
         Apatch("apatch", "APatch"),
         Magisk("magisk", "Magisk"),
-        Omniroot("omniroot", "omniroot");
+        Kernist("kernist", "kernist");
 
         companion object {
             fun of(id: String): Provider? = entries.firstOrNull { it.id == id.trim() }
@@ -193,7 +194,7 @@ class OmnirootClient(
     /**
      * Thrown when the daemon binary cannot be started at all — not installed, or
      * not executable by this uid. Distinct from [DaemonError] (the daemon ran and
-     * refused) because the UI should say "omniroot isn't installed on this device"
+     * refused) because the UI should say "kernist isn't installed on this device"
      * rather than showing a shell diagnostic.
      */
     class DaemonMissing(message: String) : Exception(message)
@@ -226,7 +227,7 @@ class OmnirootClient(
             if (localAvailable() && looksUnusable(out)) {
                 return@withContext localOrMissing(args.toList(), out.trim())
             }
-            throw DaemonError("omnirootd ${args.joinToString(" ")} failed ($code): ${out.trim()}")
+            throw DaemonError("kernistd ${args.joinToString(" ")} failed ($code): ${out.trim()}")
         }
         out
     }
@@ -251,7 +252,7 @@ class OmnirootClient(
             }
         }
         throw DaemonMissing(
-            "omnirootd is not installed at $binary — install omniroot first " +
+            "kernistd is not installed at $binary — install kernist first " +
                 "(${why ?: "binary not found"})",
         )
     }
@@ -532,6 +533,237 @@ class OmnirootClient(
 
     suspend fun migrate(flavour: String, from: String): String =
         exec("migrate", flavour, "--from", from)
+
+    // ------------------------------------------------------------- superkey
+
+    data class SuperkeyInfo(
+        val algorithm: String,
+        val bytes: Int,
+        val persisted: Boolean,
+        val keyId: String,
+        val location: String,
+        val rotates: String,
+    )
+
+    suspend fun superkeyInfo(): SuperkeyInfo {
+        val o = JSONObject(execJson("superkey", "info")).optJSONObject("info") ?: JSONObject()
+        return SuperkeyInfo(
+            algorithm = o.optString("algorithm", "hmac-sha256"),
+            bytes = o.optInt("bytes"),
+            persisted = o.optBoolean("persisted"),
+            keyId = o.optString("key_id", ""),
+            location = o.optString("location", "?"),
+            rotates = o.optString("rotates", "?"),
+        )
+    }
+
+    /** Sign a request body. Returns the signature (never the key). */
+    suspend fun superkeySign(body: String): String =
+        JSONObject(execJson("superkey", "sign", "--body", body)).optString("signature")
+
+    /** Would this signature authorise this body right now? */
+    suspend fun superkeyVerify(body: String, signature: String): Boolean =
+        JSONObject(execJson("superkey", "verify", "--body", body, "--signature", signature))
+            .optBoolean("valid")
+
+    suspend fun superkeyRotate(): SuperkeyInfo {
+        JSONObject(execJson("superkey", "rotate")) // rotates as a side effect
+        return superkeyInfo()
+    }
+
+    // ---------------------------------------------------------------- hiding
+
+    data class HidePlan(
+        val profile: String,
+        val denied: List<String>,
+        val vectors: List<String>,
+        val uncovered: List<String>,
+        val complete: Boolean,
+        val enforcing: Boolean,
+    ) {
+        companion object {
+            fun of(o: JSONObject) = HidePlan(
+                profile = o.optString("profile", "none"),
+                denied = o.optJSONArray("denied").toStringList(),
+                vectors = o.optJSONArray("vectors").toStringList(),
+                uncovered = o.optJSONArray("uncovered").toStringList(),
+                complete = o.optBoolean("complete"),
+                enforcing = o.optBoolean("enforcing"),
+            )
+        }
+    }
+
+    suspend fun hideStatus(): HidePlan =
+        HidePlan.of(JSONObject(execJson("hide", "status")).optJSONObject("plan") ?: JSONObject())
+
+    /** Every vector and whether the active profile covers it. */
+    suspend fun hideVectors(): List<Pair<String, Boolean>> {
+        val plan = hideStatus()
+        return Secure.HIDE_VECTORS.keys.map { it to (it in plan.vectors) }
+    }
+
+    suspend fun setHideProfile(profile: String): HidePlan =
+        HidePlan.of(JSONObject(execJson("hide", "profile", profile)).optJSONObject("plan") ?: JSONObject())
+
+    suspend fun deny(pkg: String, denied: Boolean): HidePlan =
+        HidePlan.of(
+            JSONObject(execJson("hide", if (denied) "deny" else "allow", pkg))
+                .optJSONObject("plan") ?: JSONObject(),
+        )
+
+    suspend fun deniedPackages(): List<String> =
+        execJson("hide", "list").let { JSONObject("{\"p\":$it}").optJSONArray("p").toStringList() }
+
+    // ------------------------------------------------------------- ecosystem
+
+    data class Ecosystem(
+        val dir: String,
+        val required: List<String>,
+        val optional: List<String>,
+        val compat: Map<String, String>,
+        val note: String,
+    )
+
+    suspend fun ecosystem(): Ecosystem {
+        val o = JSONObject(execJson("ecosystem"))
+        val compat = o.optJSONObject("compat") ?: JSONObject()
+        return Ecosystem(
+            dir = o.optString("dir", "/data/adb/modules"),
+            required = o.optJSONArray("required").toStringList(),
+            optional = o.optJSONArray("optional").toStringList(),
+            compat = compat.keys().asSequence().associateWith { compat.optString(it) },
+            note = o.optString("note", ""),
+        )
+    }
+
+    // ------------------------------------------------------------ boot image
+
+    data class BootImageInfo(
+        val path: String,
+        val ok: Boolean,
+        val reason: String?,
+        val headerVersion: Int,
+        val pageSize: Int,
+        val kernelKind: String,
+        val ramdiskKind: String,
+        val repackable: Boolean,
+        val size: Long,
+        val checksumOk: Boolean,
+    )
+
+    suspend fun bootImageInspect(path: String): BootImageInfo {
+        val o = JSONObject(execJson("boot-image", "inspect", path))
+        val d = o.optJSONObject("describe") ?: JSONObject()
+        return BootImageInfo(
+            path = o.optString("path", path),
+            ok = o.optBoolean("ok"),
+            reason = o.optString("reason", "").takeIf { it.isNotBlank() },
+            headerVersion = d.optInt("header_version"),
+            pageSize = d.optInt("page_size"),
+            kernelKind = d.optString("kernel", "?"),
+            ramdiskKind = d.optString("ramdisk", "?"),
+            repackable = d.optBoolean("repackable"),
+            size = d.optLong("size"),
+            checksumOk = o.optBoolean("checksum_ok"),
+        )
+    }
+
+    data class BootPatchPlan(
+        val ok: Boolean,
+        val refuse: String?,
+        val add: List<String>,
+        val replace: List<String>,
+        val backend: String,
+    )
+
+    suspend fun bootImagePlan(path: String): BootPatchPlan {
+        val o = JSONObject(execJson("boot-image", "plan", path))
+        val refuse = o.opt("refuse")
+        return BootPatchPlan(
+            ok = o.optBoolean("ok"),
+            refuse = if (refuse == null || refuse == JSONObject.NULL) null else refuse.toString(),
+            add = o.optJSONArray("add").toStringList(),
+            replace = o.optJSONArray("replace").toStringList(),
+            backend = o.optString("backend", "?"),
+        )
+    }
+
+    data class BootPatchResult(
+        val ok: Boolean,
+        val out: String,
+        val outSize: Long,
+        val sha256: String,
+        val hookEntries: List<String>,
+        val verified: Boolean,
+    )
+
+    suspend fun bootImagePatch(path: String): BootPatchResult {
+        val o = JSONObject(execJson("boot-image", "patch", path))
+        return BootPatchResult(
+            ok = o.optBoolean("ok"),
+            out = o.optString("out"),
+            outSize = o.optLong("out_size"),
+            sha256 = o.optString("sha256"),
+            hookEntries = o.optJSONArray("hook_entries").toStringList(),
+            verified = o.optBoolean("verified"),
+        )
+    }
+
+    data class BootVerify(
+        val ok: Boolean,
+        val hookEntries: List<String>,
+        val checksumOk: Boolean,
+        val sha256: String,
+        val reason: String?,
+    )
+
+    suspend fun bootImageVerify(path: String): BootVerify {
+        val o = JSONObject(execJson("boot-image", "verify", path))
+        return BootVerify(
+            ok = o.optBoolean("ok"),
+            hookEntries = o.optJSONArray("hook_entries").toStringList(),
+            checksumOk = o.optBoolean("checksum_ok"),
+            sha256 = o.optString("sha256"),
+            reason = o.optString("reason", "").takeIf { it.isNotBlank() },
+        )
+    }
+
+    data class StagedImage(val name: String, val path: String, val size: Long, val staged: Long)
+
+    suspend fun stagedImages(): List<StagedImage> {
+        val arr = JSONArray(execJson("boot-image", "list"))
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            StagedImage(
+                name = o.optString("name"),
+                path = o.optString("path"),
+                size = o.optLong("size"),
+                staged = o.optLong("staged"),
+            )
+        }
+    }
+
+    /** Copy a picked boot image into app storage so the engine can read it. */
+    fun stageImage(source: java.io.InputStream, name: String): java.io.File {
+        // Stage where the *engine that will read it* lives. Writing under the
+        // daemon's /data/adb/kernist fails without root and the import silently
+        // does nothing, which is worse than telling the user.
+        val dir = local?.rootDir() ?: java.io.File(stateDir)
+        val out = java.io.File(dir, "boot-images/$name")
+        out.parentFile?.mkdirs()
+        source.use { input -> out.outputStream().use { input.copyTo(it) } }
+        if (!out.isFile || out.length() == 0L) {
+            throw java.io.IOException("could not write ${out.absolutePath}")
+        }
+        return out
+    }
+
+    /**
+     * Paths shown to the user. On a stock device this is the app-private engine
+     * dir; with the daemon present it is the daemon's state dir.
+     */
+    fun stagingDirLabel(): String =
+        (local?.rootDir() ?: java.io.File(stateDir)).absolutePath + "/boot-images"
 
     // ---------------------------------------------------------------- activity
 

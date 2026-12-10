@@ -1,6 +1,6 @@
 """Run all three upstream daemons at once.
 
-omniroot's merged stack is three real daemons, not a simulation:
+kernist's merged stack is three real daemons, not a simulation:
 
     layer     daemon        state directory       upstream tree
     -------   -----------   -------------------   --------------------------------
@@ -202,7 +202,7 @@ def _selftest():
         else:
             bad.append(name)
 
-    tmp = tempfile.mkdtemp(prefix="omniroot-sup-")
+    tmp = tempfile.mkdtemp(prefix="kernist-sup-")
     # build a fake device tree: only ksud installed, nothing running
     ksu_bin = os.path.join(tmp, "ksu", "bin")
     os.makedirs(ksu_bin)

@@ -1,4 +1,4 @@
-package dev.omniroot.manager.ui
+package dev.kernist.manager.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement

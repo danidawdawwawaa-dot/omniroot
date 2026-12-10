@@ -1,6 +1,6 @@
 # Kernel side — what to build and why it is not built here
 
-`omniroot.h` is the ABI. This file is the honest build note.
+`kernist.h` is the ABI. This file is the honest build note.
 
 ## Why nothing in `kernel/` is compiled
 
@@ -13,9 +13,9 @@ Compiling it needs, per device:
    kernel module from a different KMI will refuse to load or, worse, load and
    corrupt state.
 3. For `app_profile`: KernelSU v3.3.1's kernel sources for that KMI, ported onto
-   `struct omniroot_backend_ops`.
+   `struct kernist_backend_ops`.
 4. For `kernelpatch`: KernelPatch, with the SuperKey path replaced by
-   `OMNIROOT_IOC_SESSION` (ADR-004).
+   `KERNIST_IOC_SESSION` (ADR-004).
 5. A sacrificial device. Every one of these can brick a phone.
 
 None of those exist on the machine this was written on (no NDK, no clang, no
@@ -25,7 +25,7 @@ contract only.
 ## Per-backend work, in order of payoff
 
 ### `userspace` (0 kernel work)
-Already fully specified. `omnirootd` enforces grants in userspace exactly as
+Already fully specified. `kernistd` enforces grants in userspace exactly as
 `magiskd` does. Works on any kernel ≥ 3.x. This is what the reference
 implementation in `userspace/` models, and it is why the project is useful
 before any C exists.
@@ -34,23 +34,23 @@ before any C exists.
 - Take KernelSU v3.3.1 `kernel/` for the target KMI.
 - Implement `grant`, `revoke`, `set_profile`, `caps` on top of its existing
   appid manager. The logic already exists; this is an adapter.
-- Register with `omniroot_register_backend()`.
+- Register with `kernist_register_backend()`.
 - Keep KernelSU's LKM packaging so `init_boot` patching still applies.
 - Port the `hide` path (per-app module unmount) and set
-  `OMNIROOT_CAP_HIDE`.
+  `KERNIST_CAP_HIDE`.
 
 ### `kernelpatch` (APatch port, ~3–6 weeks)
 - Take KernelPatch.
 - **Delete the SuperKey check.** Replace with: kernel generates
-  `secret[32]` at boot, returns it once via `OMNIROOT_IOC_SESSION` to the first
+  `secret[32]` at boot, returns it once via `KERNIST_IOC_SESSION` to the first
   caller whose signer matches the provisioned manager cert, then the ioctl is
   refused for every subsequent caller until reboot. This is the only
   non-upstream security change and it is deliberate (ADR-004).
-- Wire KPM load/unload to its existing KPM loader; set `OMNIROOT_CAP_KPM`.
-- Set `OMNIROOT_CAP_EPHEMERAL_KEY`.
+- Wire KPM load/unload to its existing KPM loader; set `KERNIST_CAP_KPM`.
+- Set `KERNIST_CAP_EPHEMERAL_KEY`.
 
 ### SUSFS (optional, ~1 week)
-- Weak-link against `omniroot_susfs` (already declared in the header).
+- Weak-link against `kernist_susfs` (already declared in the header).
 - Expose `set_sus_path` / `add_sus_mount` / `hide_sus_mnts_for_non_su` through
   the `app_profile` backend, which is where KSUN/SukiSU put them.
 - A kernel without SUSFS must still link — hence the weak symbol.
@@ -61,11 +61,11 @@ before any C exists.
 # GKI LKM, kernel 5.10 android12
 export KMI=android12-5.10-9
 make -C "$KDIR" M="$PWD/kernel" ARCH=arm64 LLVM=1 \
-     CONFIG_OMNIROOT_APP_PROFILE=y modules
+     CONFIG_KERNIST_APP_PROFILE=y modules
 
 # non-GKI arm64, built into the kernel
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-     O=out omniroot_defconfig
+     O=out kernist_defconfig
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out -j4
 ```
 
@@ -74,8 +74,8 @@ this box is roughly 40–70 minutes.
 
 ## What to verify before flashing anything
 
-1. `omniroot-patch plan boot.img --kernel $(uname -r)` says which backend you get.
+1. `kernist-patch plan boot.img --kernel $(uname -r)` says which backend you get.
 2. The module in `kernel/` loads on the device with `insmod` and `dmesg` shows
    the registered backend name.
-3. `omnirootd backend get` on the device matches that name.
+3. `kernistd backend get` on the device matches that name.
 4. Only then patch and flash — and keep the stock `boot.img` on disk.

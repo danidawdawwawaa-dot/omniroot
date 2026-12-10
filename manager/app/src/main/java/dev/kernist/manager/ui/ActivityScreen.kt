@@ -1,4 +1,4 @@
-package dev.omniroot.manager.ui
+package dev.kernist.manager.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -27,8 +27,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import dev.omniroot.manager.OmnirootClient
-import dev.omniroot.manager.OmnirootClient.Event
+import dev.kernist.manager.KernistClient
+import dev.kernist.manager.KernistClient.Event
 import kotlinx.coroutines.launch
 
 /**
@@ -37,7 +37,7 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun ActivityScreen(
-    client: OmnirootClient,
+    client: KernistClient,
     onMessage: (UiMessage) -> Unit,
     modifier: Modifier = Modifier,
 ) {

@@ -1,4 +1,4 @@
-package dev.omniroot.manager.ui
+package dev.kernist.manager.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -30,13 +30,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import dev.omniroot.manager.OmnirootClient
-import dev.omniroot.manager.OmnirootClient.StoreEntry
+import dev.kernist.manager.KernistClient
+import dev.kernist.manager.KernistClient.StoreEntry
 import kotlinx.coroutines.launch
 
 @Composable
 fun StoreScreen(
-    client: OmnirootClient,
+    client: KernistClient,
     onMessage: (UiMessage) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -233,11 +233,11 @@ private fun StoreCard(e: StoreEntry, onInstall: () -> Unit) {
 
 @Composable
 fun AppsScreen(
-    client: OmnirootClient,
+    client: KernistClient,
     onMessage: (UiMessage) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var grants by remember { mutableStateOf<List<OmnirootClient.Grant>?>(null) }
+    var grants by remember { mutableStateOf<List<KernistClient.Grant>?>(null) }
     val scope = rememberCoroutineScope()
 
     suspend fun reload() {
