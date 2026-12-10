@@ -375,7 +375,16 @@ ls dex/classes*.dex >/dev/null 2>&1 || die "d8 produced no dex"
 
 say "packaging"
 cp base.apk unaligned.apk
-zip -q -j unaligned.apk dex/classes*.dex
+# A reproducible build has to reproduce the whole file, not just the payload.
+# `zip` stamps each entry with the file's mtime, so the two dex files carried the
+# wall-clock time of the build into the archive -- and because that is inside the
+# v2-signed region, the signature block differed too. Two builds of the same tree
+# produced different APKs, so nobody could verify a release by rebuilding it.
+# zip stores DOS local time, so the pinned mtime has to be converted in a fixed
+# zone or the bytes depend on the builder's TZ.
+export TZ=UTC
+touch -t 198001010000 dex/classes*.dex
+zip -q -X -j unaligned.apk dex/classes*.dex
 "$BT/zipalign" -f -p 4 unaligned.apk aligned.apk || die "zipalign"
 
 say "signing"

@@ -697,6 +697,33 @@ check "no ViewKt from the wrong savedstate in the apk" \
   "apk='${apk:-$ROOT/dist/kernist-manager-debug.apk}'; \
    [ ! -f \"\$apk\" ] || ! unzip -p \"\$apk\" 'classes*.dex' 2>/dev/null | rg -q 'androidx/savedstate/ViewKt'"
 
+echo "== the APK is reproducible from its inputs =="
+# Two builds of the same tree produced different files. The dex and META-INF
+# entries were stamped with the wall-clock build time, and because that region is
+# inside the v2 signature, the signature block differed too -- 605 bytes. The
+# effect: nobody could check a published release by rebuilding it, and the only
+# way to notice was to diff two APKs byte by byte.
+check "build pins the dex mtime before zipping" \
+  "rg -q 'touch -t 198001010000 dex/classes' '$ROOT/scripts/build-apk.sh'"
+if [ -f "$ROOT/dist/kernist-manager-debug.apk" ]; then
+  if python3 - "$ROOT/dist/kernist-manager-debug.apk" <<'PYREPRO'
+import sys, zipfile
+# DOS timestamps have no notion of year 0; 1980 is the epoch zip can express.
+bad = [(i.filename, i.date_time) for i in zipfile.ZipFile(sys.argv[1]).infolist()
+       if i.date_time[0] != 1980]
+if bad:
+    print("entries carrying build-time timestamps:", bad[:5])
+    sys.exit(1)
+PYREPRO
+  then
+    ok "every zip entry carries the pinned timestamp"
+  else
+    bad "the apk embeds build-time timestamps, so rebuilds will differ"
+  fi
+else
+  echo "  skip apk reproducibility (no apk built yet)"
+fi
+
 echo "== README claims are executable =="
 # A README rots silently: this one quoted test counts from three releases ago, a
 # 6.8 MB APK, and three peer daemons after ADR-010 replaced them. The count claim
