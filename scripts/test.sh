@@ -509,6 +509,54 @@ PY
       bad "apk has unresolved classes -- it would crash at runtime"
     fi
 
+    # The new screens and engines must be DEFINED in the dex, not merely
+    # referenced. This project has shipped four APKs that compiled fine and died
+    # at runtime with NoClassDefFoundError; each time `strings` on the dex would
+    # have shown the name, because a reference is still a string.
+    if python3 - "$apk" <<'PYDEX'
+import sys, os, struct, tempfile, zipfile
+def uleb(b, o):
+    r = s = 0
+    while True:
+        x = b[o]; o += 1; r |= (x & 0x7f) << s; s += 7
+        if not x & 0x80:
+            return r, o
+def defined_in(path):
+    b = open(path, "rb").read()
+    if b[:4] != b"dex\n":
+        return set()
+    (sis, sio, tis, tio, _p, _po, _f, _fo, _m, _mo, cds, cdo) = struct.unpack_from("<12I", b, 56)
+    def st(i):
+        off = struct.unpack_from("<I", b, sio + 4 * i)[0]
+        n, o = uleb(b, off)
+        return b[o:o + n].decode("utf-8", "replace")
+    types = [st(struct.unpack_from("<I", b, tio + 4 * i)[0]) for i in range(tis)]
+    return {types[struct.unpack_from("<I", b, cdo + 32 * i)[0]] for i in range(cds)}
+want = [
+    "Ldev/kernist/manager/core/BootImage;",
+    "Ldev/kernist/manager/core/Secure;",
+    "Ldev/kernist/manager/core/LocalState;",
+    "Ldev/kernist/manager/KernistClient;",
+    "Ldev/kernist/manager/MainActivity;",
+    "Ldev/kernist/manager/ui/PowerScreensKt;",
+]
+have = set()
+with tempfile.TemporaryDirectory() as td, zipfile.ZipFile(sys.argv[1]) as z:
+    for n in [x for x in z.namelist() if x.startswith("classes") and x.endswith(".dex")]:
+        p = os.path.join(td, n)
+        open(p, "wb").write(z.read(n))
+        have |= defined_in(p)
+missing = [w for w in want if w not in have]
+if missing:
+    print("not defined in dex:", missing)
+    sys.exit(1)
+PYDEX
+    then
+      ok "new engines and screens are defined in the dex"
+    else
+      bad "a new engine or screen is only referenced, not defined"
+    fi
+
     # Library R classes. Compose's own ComposeView constructor reads
     # androidx.customview.poolingcontainer.R$id on the FIRST frame, so a missing
     # R class is an instant crash, not a deep-path edge case.
