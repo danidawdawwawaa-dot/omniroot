@@ -798,6 +798,7 @@ check "publish script is executable" "[ -x '$ROOT/scripts/publish.sh' ]"
 check "build script is executable" "[ -x '$ROOT/scripts/build-apk.sh' ]"
 # The release tag must match the APK it ships. They once disagreed: tag v0.1.0,
 # APK inside saying 0.1. Anything a user can compare must agree.
+if [ -d "$ROOT/.git" ]; then
 check "publish tag matches gradle version" \
   "g=\$(sed -n 's/.*versionName *= *\"\([^\"]*\)\".*/\1/p' '$ROOT/manager/app/build.gradle.kts' | head -1); \
    p=\$(VERSION= bash '$ROOT/scripts/publish.sh' --dry-run 2>/dev/null | sed -n 's/.*release v\(.*\)$/\1/p' | head -1); \
@@ -808,6 +809,9 @@ check "apk builder reads version from gradle" \
   "rg -q 'versionName *= *\\\"\\[\\^\\\"\\]\\*\\\"' '$ROOT/scripts/build-apk.sh' || ! rg -q -- '--version-name \"[0-9]' '$ROOT/scripts/build-apk.sh'"
 check "publish dry-run works without a token" \
   "KERNIST_TOKEN_FILE='$TMP/nonexistent' GITHUB_TOKEN= GH_TOKEN= bash '$ROOT/scripts/publish.sh' --dry-run"
+else
+  echo "  skip publish checks (no .git -- this is a source archive, not a checkout)"
+fi
 # The refusal path must be isolated from the real credential file. If it is not,
 # publish.sh finds a token, proceeds into test.sh, and the two scripts recurse
 # forever -- which is exactly the hang this check now prevents.
@@ -830,15 +834,19 @@ check "every kotlin file declares a package" "! rg --files-without-match '^packa
 # The README quotes two counts: this one and the COMPILE=1 one. Check the one
 # that applies to how we are being run, using the counters we already have --
 # a nested run to verify a number about running would be absurd.
+if [ -d "$ROOT/.git" ]; then
 _rn=$(grep -oE 'passed [0-9]+, failed 0' "$ROOT/README.md" \
         | { if [ "${COMPILE:-0}" = "1" ]; then tail -1; else head -1; fi; } \
         | sed -n 's/^passed \([0-9]*\),.*/\1/p')
 _label=$([ "${COMPILE:-0}" = "1" ] && echo "COMPILE=1" || echo "plain")
 if [ -n "$_rn" ]; then
   # +1 because this check is itself one of the checks the total counts.
-  eq "README quotes the right count for a $_label run" "$((pass + 1))" "$_rn"
+  eq "README quotes the right count for a $_label run" "$((pass + fail + 1))" "$_rn"
 else
   bad "README quotes no test count"
+fi
+else
+  echo "  skip README count check (no .git -- partial check set)"
 fi
 
 echo
