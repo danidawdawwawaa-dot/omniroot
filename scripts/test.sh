@@ -697,6 +697,50 @@ check "no ViewKt from the wrong savedstate in the apk" \
   "apk='${apk:-$ROOT/dist/kernist-manager-debug.apk}'; \
    [ ! -f \"\$apk\" ] || ! unzip -p \"\$apk\" 'classes*.dex' 2>/dev/null | rg -q 'androidx/savedstate/ViewKt'"
 
+echo "== release notes are in the repo and self-checking =="
+# The notes were an inline string in publish.sh, so re-running publish reverted a
+# hand-corrected release body to a template that claimed the app could not patch
+# boot images -- which it had been able to do for two releases.
+check "release notes live in the repo" "[ -f '$ROOT/RELEASE_NOTES.md' ]"
+check "publish reads the notes file" \
+  "rg -q 'RELEASE_NOTES.md' '$ROOT/scripts/publish.sh'"
+check "publish no longer inlines a release body" \
+  "! rg -q 'This is the manager app only' '$ROOT/scripts/publish.sh'"
+check "notes state the app patches boot images" \
+  "rg -qi 'import a .boot.img. through the system file picker' '$ROOT/RELEASE_NOTES.md'"
+if [ -f "$ROOT/dist/kernist-manager-debug.apk" ] && [ -d "$ROOT/.git" ]; then
+  cat > "$TMP/notes.sh" <<'RN'
+#!/bin/bash
+set -uo pipefail
+ROOT="$1"
+# Render the notes exactly as publish.sh does, then check nothing is left
+# unsubstituted and the quoted hash is the hash of the artifact.
+python3 - "$ROOT" <<'PYRN'
+import hashlib, os, re, sys
+root = sys.argv[1]
+apk = os.path.join(root, "dist/kernist-manager-debug.apk")
+digest = hashlib.sha256(open(apk, "rb").read()).hexdigest()
+body = (open(os.path.join(root, "RELEASE_NOTES.md")).read()
+        .replace("@VERSION@", "X.Y").replace("@TAG@", "vX.Y").replace("@SHA256@", digest))
+left = re.findall(r"@[A-Z0-9]+@", body)
+if left:
+    sys.exit(f"unsubstituted placeholders: {left}")
+if digest not in body:
+    sys.exit("the notes do not quote the artifact's real sha256")
+# The hash must come from @SHA256@, never be typed in: a literal 64-hex digest in
+# the source is exactly how the quoted counts rotted to three releases old.
+literal = re.findall(r"\b[0-9a-f]{64}\b", open(os.path.join(root, "RELEASE_NOTES.md")).read())
+if literal:
+    sys.exit(f"the notes hardcode a hash instead of using @SHA256@: {literal[0][:12]}...")
+PYRN
+RN
+  chmod +x "$TMP/notes.sh"
+  check "release notes render with the real hash" \
+    "bash '$TMP/notes.sh' '$ROOT'"
+else
+  echo "  skip release note rendering (no apk or no .git)"
+fi
+
 echo "== the APK is reproducible from its inputs =="
 # Two builds of the same tree produced different files. The dex and META-INF
 # entries were stamped with the wall-clock build time, and because that region is

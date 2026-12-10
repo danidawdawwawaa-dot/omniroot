@@ -147,22 +147,25 @@ say "creating release $TAG with the APK"
 curl -sf "${auth[@]}" -X DELETE "$API/repos/$OWNER/$REPO_NAME/releases/tags/$TAG" >/dev/null 2>&1
 curl -sf "${auth[@]}" -X DELETE "$API/repos/$OWNER/$REPO_NAME/git/refs/tags/$TAG" >/dev/null 2>&1
 
-python3 - "$API" "$OWNER" "$REPO_NAME" "$TAG" "$VERSION" >/tmp/rel.json <<'PY'
-import json, sys
-api, owner, repo, tag, ver = sys.argv[1:6]
+# Release notes live in the repo, not in this script. They used to be an inline
+# string, so re-running publish.sh silently reverted a hand-corrected release
+# body back to a stale template -- the second time v0.5 went out, its notes again
+# claimed the app could not patch boot images, which it can.
+NOTES="$ROOT/RELEASE_NOTES.md"
+[ -f "$NOTES" ] || die "missing $NOTES"
+python3 - "$API" "$OWNER" "$REPO_NAME" "$TAG" "$VERSION" "$NOTES" "$APK" >/tmp/rel.json <<'PY'
+import hashlib, json, sys
+api, owner, repo, tag, ver, notes, apk = sys.argv[1:8]
+digest = hashlib.sha256(open(apk, "rb").read()).hexdigest()
+body = (open(notes).read()
+        .replace("@VERSION@", ver)
+        .replace("@TAG@", tag)
+        .replace("@SHA256@", digest))
 print(json.dumps({
     "tag_name": tag,
     "target_commitish": "main",
     "name": f"kernist {ver} - manager APK",
-    "body": (
-        "Debug-signed manager APK, built by `scripts/build-apk.sh` with no Android\n"
-        "SDK (aapt2 -> kotlinc + Compose -> d8 -> zipalign -> apksigner).\n\n"
-        "**This is the manager app only.** It needs the `kernistd` daemon to do\n"
-        "anything; without it the app opens and says so. There is no flashable boot\n"
-        "image yet - the kernel backend is the remaining work, see docs/scope.md.\n\n"
-        "Signed with a self-signed debug key, so sideload only:\n"
-        f"`adb install kernist-manager-{ver}.apk`"
-    ),
+    "body": body,
     "draft": False,
     "prerelease": True,
 }))

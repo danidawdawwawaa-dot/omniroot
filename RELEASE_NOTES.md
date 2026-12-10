@@ -1,0 +1,40 @@
+Debug-signed manager APK, built by `scripts/build-apk.sh` with no Android SDK
+(aapt2 -> kotlinc + Compose -> d8 -> zipalign -> apksigner).
+
+**What works on a stock, unrooted phone** (verified on-device, API 31 x86_64):
+
+- **Boot image** - import a `boot.img` through the system file picker, inspect its
+  header (v0-v4, page size, kernel, ramdisk compression, checksum), see the plan,
+  patch it and verify the result. The patch never writes over your input: the
+  output is `patched-<name>.img` beside it. Header v0-v4 and gzip/supported
+  ramdisks. The app's engine and the CLI's Python engine produce **byte-identical**
+  images, and that is tested both ways.
+- **Superkey** - the request-authorisation secret: HMAC-SHA256, per-boot, never
+  shown. Sign a body, verify it, and watch the same signature get rejected when
+  the body changes. Rotate invalidates everything signed before it.
+- **Hiding** - one checklist over six vectors with four profiles, instead of
+  three overlapping deny-lists. A profile with no targets is reported as *not
+  enforcement*, because that is what it is.
+
+**What needs the `kernistd` daemon** (not in this APK): actually enforcing hiding,
+mounting modules, and loading kernel payloads. Without it every screen says
+`daemon not installed` rather than pretending, and the Status screen reports
+`single` / `present, not enforced`.
+
+There is no flashable boot image in this release - the kernel backend is the
+remaining work, see `docs/scope.md`.
+
+## Verifying this download
+
+This APK is reproducible. Rebuild it from the tag and the bytes match:
+
+```bash
+git clone https://github.com/danidawdawwawaa-dot/omniroot && cd omniroot
+git checkout @TAG@
+./scripts/build-apk.sh
+sha256sum dist/kernist-manager-debug.apk
+# @SHA256@
+```
+
+Signed with a self-signed debug key, so sideload only:
+`adb install kernist-manager-@VERSION@.apk`
