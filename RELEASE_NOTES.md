@@ -15,6 +15,12 @@ Debug-signed manager APK, built by `scripts/build-apk.sh` with no Android SDK
 - **Hiding** - one checklist over six vectors with four profiles, instead of
   three overlapping deny-lists. A profile with no targets is reported as *not
   enforcement*, because that is what it is.
+- **Modules** - install a module zip through the system file picker, enable or
+  disable it, and uninstall it. `module.prop` is read and validated as the other
+  managers read it, and an archive that escapes its staging directory is refused.
+- **Apps** - grant root to a package by name. The uid is resolved from
+  PackageManager rather than typed, because a grant to a uid the package does not
+  run as would be a silent no-op.
 
 **What needs the `kernistd` daemon** (not in this APK): actually enforcing hiding,
 mounting modules, and loading kernel payloads. Without it every screen says
