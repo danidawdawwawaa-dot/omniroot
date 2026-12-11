@@ -1,5 +1,7 @@
 package dev.kernist.manager.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -33,6 +35,7 @@ import dev.kernist.manager.KernistClient
 import dev.kernist.manager.KernistClient.Caps
 import dev.kernist.manager.KernistClient.Module
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Snackbar-ish message surface shared by the screens. */
 data class UiMessage(val text: String, val error: Boolean = false)
@@ -361,87 +364,159 @@ fun ModulesScreen(
     modifier: Modifier = Modifier,
 ) {
     var mods by remember { mutableStateOf<List<Module>?>(null) }
+    var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
 
     suspend fun reload() {
         runCatching { mods = client.modules() }
             .onFailure { onMessage(UiMessage(it.message ?: "failed", true)) }
     }
 
+    // Pick a module zip from anywhere the system can read. The engine needs a
+    // real path, so stage it into app storage first -- same as boot images.
+    val zipPicker = rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+    ) { uri: android.net.Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            busy = true
+            runCatching {
+                val name = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    val resolver = context.contentResolver
+                    val display = resolver.query(uri, null, null, null, null)?.use { c ->
+                        val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+                    }
+                    val safe = (display ?: "module.zip").replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    val input = resolver.openInputStream(uri)
+                        ?: throw java.io.IOException("cannot open the picked file")
+                    val staged = client.stageModule(input, safe)
+                    client.installModule(staged.absolutePath)
+                    safe
+                }
+                reload()
+                onMessage(UiMessage("Installed $name"))
+            }.onFailure { onMessage(UiMessage(it.message ?: "install failed", true)) }
+            busy = false
+        }
+    }
+
     LaunchedEffect(Unit) { reload() }
 
-    val list = mods
-    if (list == null) {
-        EmptyState("Loading modules", "talking to kernistd…", OmniIcons.Modules, modifier)
-        return
-    }
-    if (list.isEmpty()) {
-        EmptyState(
-            "No modules installed",
-            "Install one from the Store tab, or point the installer at a module zip.",
-            OmniIcons.Modules, modifier,
-        )
-        return
-    }
-
-    LazyColumn(
-        modifier.fillMaxSize(),
-        contentPadding = PaddingValues(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        items(list, key = { it.id }) { m ->
-            Card(
-                Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = if (m.enabled)
-                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
-                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.15f),
-                ),
+    Column(modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FilledTonalButton(
+                onClick = { zipPicker.launch(arrayOf("application/zip", "application/octet-stream")) },
+                enabled = !busy,
             ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                Icon(OmniIcons.Build, contentDescription = null, modifier = Modifier.size(16.dp))
+                Text("  Install from zip")
+            }
+        }
+        val list = mods
+        if (list == null) {
+            EmptyState("Loading modules", "talking to kernistd…", OmniIcons.Modules,
+                       Modifier.weight(1f))
+            return@Column
+        }
+        if (list.isEmpty()) {
+            EmptyState(
+                "No modules installed",
+                "Install one from the Store tab, or from a module zip on this device.",
+                OmniIcons.Modules, Modifier.weight(1f),
+            )
+            return@Column
+        }
+
+        LazyColumn(
+            Modifier.weight(1f),
+            contentPadding = PaddingValues(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(list, key = { it.id }) { m ->
+                Card(
+                    Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (m.enabled)
+                            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.15f),
+                    ),
                 ) {
-                    StatusDot(m.enabled)
-                    Column(Modifier.weight(1f)) {
-                        Text(m.name, style = MaterialTheme.typography.titleSmall)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Chip("v${m.version}", MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(
+                        Modifier.fillMaxWidth().padding(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StatusDot(m.enabled)
+                        Column(Modifier.weight(1f)) {
+                            Text(m.name, style = MaterialTheme.typography.titleSmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Chip(
+                                    // module.prop authors write both "1.2" and "v1.2";
+                                    // blindly prefixing rendered "vv1.2".
+                                    if (m.version.startsWith("v", ignoreCase = true)) m.version
+                                    else "v${m.version}",
+                                    MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (m.mountPoints.isNotEmpty()) {
+                                    Chip("mounts ${m.mountPoints.size}", MaterialTheme.colorScheme.secondary)
+                                }
+                                if (m.scripts.isNotEmpty()) {
+                                    Chip("${m.scripts.size} scripts", MaterialTheme.colorScheme.tertiary)
+                                }
+                            }
                             if (m.mountPoints.isNotEmpty()) {
-                                Chip("mounts ${m.mountPoints.size}", MaterialTheme.colorScheme.secondary)
+                                Text(
+                                    // mountPoints already come with a leading slash
+                                    // ("/system"); prepending another rendered "//system".
+                                    m.mountPoints.joinToString { it.removePrefix("/") .let { p -> "/$p" } },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
-                            if (m.scripts.isNotEmpty()) {
-                                Chip("${m.scripts.size} scripts", MaterialTheme.colorScheme.tertiary)
-                            }
-                        }
-                        if (m.mountPoints.isNotEmpty()) {
                             Text(
-                                m.mountPoints.joinToString { "/$it" },
-                                style = MaterialTheme.typography.bodySmall,
+                                m.id,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Text(
-                            m.id,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Switch(
-                        checked = m.enabled,
-                        onCheckedChange = { on ->
-                            scope.launch {
-                                runCatching { client.setModuleEnabled(m.id, on) }
-                                    .onSuccess {
-                                        onMessage(UiMessage("${m.id} ${if (on) "enabled" else "disabled"}"))
-                                        reload()
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp),
+                               horizontalAlignment = Alignment.End) {
+                            Switch(
+                                checked = m.enabled,
+                                onCheckedChange = { on ->
+                                    scope.launch {
+                                        runCatching { client.setModuleEnabled(m.id, on) }
+                                            .onSuccess {
+                                                onMessage(UiMessage("${m.id} ${if (on) "enabled" else "disabled"}"))
+                                                reload()
+                                            }
+                                            .onFailure { onMessage(UiMessage(it.message ?: "failed", true)) }
                                     }
-                                    .onFailure { onMessage(UiMessage(it.message ?: "failed", true)) }
-                            }
-                        },
-                    )
+                                },
+                            )
+                            // Uninstall was engine-only before: the JSON command
+                            // existed and no screen called it.
+                            TextButton(
+                                onClick = {
+                                    scope.launch {
+                                        runCatching { client.removeModule(m.id) }
+                                            .onSuccess {
+                                                onMessage(UiMessage("Removed ${m.id}"))
+                                                reload()
+                                            }
+                                            .onFailure { onMessage(UiMessage(it.message ?: "remove failed", true)) }
+                                    }
+                                },
+                            ) { Text("Remove", color = MaterialTheme.colorScheme.error) }
+                        }
+                    }
                 }
             }
         }

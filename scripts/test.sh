@@ -697,6 +697,69 @@ check "no ViewKt from the wrong savedstate in the apk" \
   "apk='${apk:-$ROOT/dist/kernist-manager-debug.apk}'; \
    [ ! -f \"\$apk\" ] || ! unzip -p \"\$apk\" 'classes*.dex' 2>/dev/null | rg -q 'androidx/savedstate/ViewKt'"
 
+echo "== every engine capability has a way to reach it =="
+# The engine had `module install`, `module remove` and `grant` long before any
+# screen called them: `client.removeModule` and `client.installModule` had zero
+# UI callers, so a user could not install a module zip or uninstall a module at
+# all. A capability that exists only in the JSON contract is not a feature.
+cat > "$TMP/ui.sh" <<'UIW'
+#!/bin/bash
+set -uo pipefail
+ROOT="$1"
+fail() { echo "  $*" >&2; exit 1; }
+UI="$ROOT/manager/app/src/main/java/dev/kernist/manager/ui"
+CL="$ROOT/manager/app/src/main/java/dev/kernist/manager/KernistClient.kt"
+
+# Each of these is a user-facing action; each must be wired from a screen.
+for pair in \
+  "installModule:StatusAndModules.kt:a module zip can be installed from the UI" \
+  "removeModule:StatusAndModules.kt:a module can be uninstalled from the UI" \
+  "stageModule:StatusAndModules.kt:the module zip is staged before install" \
+  "setModuleEnabled:StatusAndModules.kt:a module can be toggled" \
+  "grant:StoreAndApps.kt:root can be granted from the UI" \
+  "revoke:StoreAndApps.kt:root can be revoked from the UI"
+do
+  fn=${pair%%:*}; rest=${pair#*:}; file=${rest%%:*}; why=${rest#*:}
+  grep -qE "client\.$fn\(" "$UI/$file" || fail "$why (no client.$fn( in $file)"
+done
+
+# The staging helpers must exist in the client, or the screens above cannot compile
+# against them.
+grep -q 'fun stageModule' "$CL" || fail "KernistClient has no stageModule"
+grep -q 'fun stageImage'  "$CL" || fail "KernistClient has no stageImage"
+
+# Picking a file must go through the system picker, not a hardcoded path: the
+# app is not root and cannot read /sdcard additions itself.
+# These must match the *call*, with its paren. Matching the bare name also
+# matches the `import` line above it, which made the check pass even after the
+# call site was removed -- it did, until this was negative-tested.
+grep -qE 'rememberLauncherForActivityResult\(' "$UI/StatusAndModules.kt" \
+  || fail "module install does not use the system file picker"
+grep -qE 'rememberLauncherForActivityResult\(' "$UI/PowerScreens.kt" \
+  || fail "boot image import does not use the system file picker"
+
+# A grant to a uid the package does not run as is a silent no-op, so the dialog
+# must resolve the real uid rather than trusting whatever was typed.
+grep -qE 'getPackageUid\(' "$UI/StoreAndApps.kt" \
+  || fail "the grant dialog does not resolve the package's real uid"
+
+# The engine reports mount points as "/system" and module.prop authors write
+# either "1.2" or "v1.2". Both were rendered with a blind prefix, on device
+# showing "//system" and "vv1.2" -- a label that contradicts its own data.
+SM="$UI/StatusAndModules.kt"
+if grep -qE 'joinToString \{ "/\$it" \}' "$SM"; then
+  fail "mount points get a second leading slash (they already have one)"
+fi
+if grep -qE 'Chip\("v\$\{m\.version\}"' "$SM"; then
+  fail "module version is prefixed unconditionally (v1.2 becomes vv1.2)"
+fi
+
+echo "UI_OK"
+UIW
+chmod +x "$TMP/ui.sh"
+check "every engine capability is reachable from a screen" \
+  "bash '$TMP/ui.sh' '$ROOT' | rg -qx 'UI_OK'"
+
 echo "== release notes are in the repo and self-checking =="
 # The notes were an inline string in publish.sh, so re-running publish reverted a
 # hand-corrected release body to a template that claimed the app could not patch

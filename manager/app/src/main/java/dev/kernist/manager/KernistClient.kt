@@ -765,6 +765,27 @@ class KernistClient(
     fun stagingDirLabel(): String =
         (local?.rootDir() ?: java.io.File(stateDir)).absolutePath + "/boot-images"
 
+    /**
+     * Stage a module zip where `module install` can read it. Same rule as
+     * stageImage: the picker's content:// URI dies with its grant, and the
+     * engine needs a real path, so copy into the app's own storage first.
+     */
+    fun stageModule(source: java.io.InputStream, name: String): java.io.File {
+        val dir = local?.rootDir() ?: java.io.File(stateDir)
+        val out = java.io.File(dir, "module-zips/$name")
+        out.parentFile?.mkdirs()
+        source.use { input -> out.outputStream().use { input.copyTo(it) } }
+        if (!out.isFile || out.length() == 0L) {
+            throw java.io.IOException(
+                "staged nothing at ${out.absolutePath} -- the write did not happen",
+            )
+        }
+        return out
+    }
+
+    fun moduleZipDirLabel(): String =
+        (local?.rootDir() ?: java.io.File(stateDir)).absolutePath + "/module-zips"
+
     // ---------------------------------------------------------------- activity
 
     suspend fun events(limit: Int = 50, kind: String? = null): List<Event> {

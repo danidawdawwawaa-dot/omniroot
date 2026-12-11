@@ -238,6 +238,7 @@ fun AppsScreen(
     modifier: Modifier = Modifier,
 ) {
     var grants by remember { mutableStateOf<List<KernistClient.Grant>?>(null) }
+    var showGrant by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     suspend fun reload() {
@@ -247,57 +248,159 @@ fun AppsScreen(
 
     LaunchedEffect(Unit) { reload() }
 
-    val list = grants
-    if (list == null) {
-        EmptyState("Loading", "reading the grant database…", OmniIcons.Apps, modifier)
-        return
-    }
-    if (list.isEmpty()) {
-        EmptyState(
-            "No apps have root",
-            "Apps request root themselves; approved ones appear here with their " +
-                "uid, SELinux context and capabilities.",
-            OmniIcons.Apps, modifier,
+    if (showGrant) {
+        GrantDialog(
+            onDismiss = { showGrant = false },
+            onGrant = { pkg, uid, selinux, caps ->
+                showGrant = false
+                scope.launch {
+                    runCatching { client.grant(pkg, uid, selinux, caps) }
+                        .onSuccess {
+                            onMessage(UiMessage("Granted root to $pkg"))
+                            reload()
+                        }
+                        .onFailure { onMessage(UiMessage(it.message ?: "grant failed", true)) }
+                }
+            },
         )
-        return
     }
-    LazyColumn(
-        modifier.fillMaxSize(),
-        contentPadding = PaddingValues(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        items(list, key = { it.pkg }) { g ->
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(g.pkg, style = MaterialTheme.typography.titleSmall)
-                        TextButton(onClick = {
-                            scope.launch {
-                                runCatching { client.revoke(g.pkg) }
-                                    .onSuccess {
-                                        onMessage(UiMessage("Revoked ${g.pkg}"))
-                                        reload()
+
+    Column(modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+            FilledTonalButton(onClick = { showGrant = true }) {
+                Text("Grant root manually")
+            }
+        }
+        val list = grants
+        when {
+            list == null -> EmptyState("Loading", "reading the grant database…",
+                                      OmniIcons.Apps, Modifier.weight(1f))
+            list.isEmpty() -> EmptyState(
+                "No apps have root",
+                "Apps request root themselves, or grant one here; approved apps " +
+                    "appear with their uid, SELinux context and capabilities.",
+                OmniIcons.Apps, Modifier.weight(1f),
+            )
+            else -> LazyColumn(
+                Modifier.weight(1f),
+                contentPadding = PaddingValues(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(list, key = { it.pkg }) { g ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(g.pkg, style = MaterialTheme.typography.titleSmall)
+                                TextButton(onClick = {
+                                    scope.launch {
+                                        runCatching { client.revoke(g.pkg) }
+                                            .onSuccess {
+                                                onMessage(UiMessage("Revoked ${g.pkg}"))
+                                                reload()
+                                            }
+                                            .onFailure { onMessage(UiMessage(it.message ?: "failed", true)) }
                                     }
-                                    .onFailure { onMessage(UiMessage(it.message ?: "failed", true)) }
+                                }) { Text("Revoke") }
                             }
-                        }) { Text("Revoke") }
-                    }
-                    DetailRow("uid", g.uid.toString(), mono = true)
-                    if (g.selinux.isNotBlank()) {
-                        DetailRow("selinux", g.selinux, mono = true)
-                    }
-                    if (g.caps.isNotEmpty()) {
-                        DetailRow("caps", g.caps.joinToString(), mono = true)
-                    }
-                    if (g.grantedAt.isNotBlank()) {
-                        DetailRow("granted", g.grantedAt)
+                            DetailRow("uid", g.uid.toString(), mono = true)
+                            if (g.selinux.isNotBlank()) {
+                                DetailRow("selinux", g.selinux, mono = true)
+                            }
+                            if (g.caps.isNotEmpty()) {
+                                DetailRow("caps", g.caps.joinToString(), mono = true)
+                            }
+                            if (g.grantedAt.isNotBlank()) {
+                                DetailRow("granted", g.grantedAt)
+                            }
+                        }
                     }
                 }
             }
         }
     }
+}
+
+/**
+ * Manual grant. uid defaults to the app's real uid on this device when the
+ * package exists -- a grant to a uid the package does not run as would be a
+ * silent no-op, which is the kind of lie this screen refuses to tell.
+ */
+@Composable
+private fun GrantDialog(
+    onDismiss: () -> Unit,
+    onGrant: (pkg: String, uid: Int, selinux: String, caps: List<String>) -> Unit,
+) {
+    var pkg by remember { mutableStateOf("") }
+    var uidText by remember { mutableStateOf("") }
+    var selinux by remember { mutableStateOf("") }
+    var capsText by remember { mutableStateOf("") }
+
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val resolvedUid: Int? = remember(pkg, uidText) {
+        uidText.toIntOrNull() ?: if (pkg.isBlank()) null else runCatching {
+            context.packageManager.getPackageUid(pkg.trim(), 0)
+        }.getOrNull()
+    }
+
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Grant root") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = pkg,
+                    onValueChange = { pkg = it },
+                    label = { Text("Package name") },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = uidText,
+                    onValueChange = { uidText = it },
+                    label = {
+                        Text(if (resolvedUid != null && uidText.isBlank())
+                                 "uid (resolved: $resolvedUid)" else "uid")
+                    },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = selinux,
+                    onValueChange = { selinux = it },
+                    label = { Text("SELinux context (optional)") },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = capsText,
+                    onValueChange = { capsText = it },
+                    label = { Text("Capabilities, comma-separated (optional)") },
+                    singleLine = true,
+                )
+                if (pkg.isNotBlank() && resolvedUid == null) {
+                    Text(
+                        "Package not installed on this device; type the uid yourself.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val uid = uidText.toIntOrNull() ?: resolvedUid ?: return@TextButton
+                    onGrant(
+                        pkg.trim(),
+                        uid,
+                        selinux.trim(),
+                        capsText.split(',').mapNotNull { it.trim().takeIf(String::isNotEmpty) },
+                    )
+                },
+                enabled = pkg.isNotBlank() && (uidText.isNotBlank() || resolvedUid != null),
+            ) { Text("Grant") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }

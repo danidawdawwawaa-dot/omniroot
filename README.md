@@ -10,10 +10,10 @@ plainly how far off it is.
 
 ```
 $ ./scripts/test.sh
-passed 115, failed 0
+passed 116, failed 0
 
 $ COMPILE=1 ./scripts/test.sh        # + real compile, + real APK build
-passed 129, failed 0
+passed 130, failed 0
 ```
 
 ## Get the app
