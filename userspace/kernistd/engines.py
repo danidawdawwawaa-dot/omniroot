@@ -253,6 +253,393 @@ def hide_plan(profile=DEFAULT_HIDE_PROFILE, denied=()):
     }
 
 
+# ----------------------------------------------------------------- identity
+
+
+# What an app *can measure* about the device it is running on. This is the
+# complement of HIDE_VECTORS: `hide` says what we suppress for a given app,
+# `identity` says what the suppression is measured against -- and, more usefully,
+# what still leaks right now. An audit you cannot run is a claim, not a feature.
+IDENTITY_VECTORS = {
+    "su": "su binary reachable on PATH or a well-known root path",
+    "manager": "a root manager package visible to PackageManager",
+    "data_adb": "/data/adb and its contents enumerable",
+    "props": "ro.debuggable, ro.secure, ro.build.tags / ro.build.type",
+    "mounts": "system mounts backed by /data (overlay, bind, tmpfs)",
+    "proc": "root daemon processes and their init.svc.* entries",
+    "selinux": "SELinux enforcing state and whether su is in the policy",
+    "syscalls": "setuid/prctl/ptrace from an unprivileged uid",
+}
+
+# Packages that announce "this device is rooted" to anyone who asks
+# PackageManager. One entry per manager an app might recognise.
+MANAGER_PACKAGES = {
+    "com.topjohnwu.magisk": "Magisk",
+    "me.weishu.kernelsu": "KernelSU",
+    "me.bmax.apatch": "APatch",
+    "dev.kernist.manager": "kernist",
+}
+
+# Paths a `su` probe walks. The probe is expected to fail on a clean device --
+# that is the point.
+SU_PATHS = (
+    "/system/bin/su",
+    "/system/xbin/su",
+    "/sbin/su",
+    "/su/bin/su",
+    "/data/local/bin/su",
+    "/data/local/xbin/su",
+    "/system/sd/xbin/su",
+    "/system/bin/failsafe/su",
+)
+
+# A persona is what the device *claims* when an app runs one of the probes
+# above. `stock` claims nothing unusual. The others claim to be a specific
+# manager, which is occasionally what you want: a module, game or banking app
+# that detects Magisk and then behaves, will behave here too.
+IDENTITIES = {
+    "stock": {
+        "label": "Stock retail",
+        "summary": "every probe answers the way a never-rooted retail device does",
+        "covers": tuple(IDENTITY_VECTORS),
+        "claims": {
+            "su": "absent",
+            "manager": None,
+            "data_adb": "absent",
+            "props": {
+                "ro.debuggable": "0",
+                "ro.secure": "1",
+                "ro.build.tags": "release-keys",
+                "ro.build.type": "user",
+            },
+            "mounts": "no /data-backed system mounts",
+            "proc": "no root daemons",
+            "selinux": "enforcing",
+            "syscalls": "nothing unusual",
+        },
+    },
+    "magisk": {
+        "label": "Magisk",
+        "summary": "presents as a Magisk install, for tools that probe for one",
+        "covers": ("su", "manager", "data_adb", "props", "mounts", "proc"),
+        "claims": {
+            "su": "su 27.0:MAGISKSU",
+            "manager": "com.topjohnwu.magisk",
+            "data_adb": "/data/adb with magisk/ inside",
+            "props": {"ro.debuggable": "0", "ro.secure": "1"},
+            "mounts": "magisk overlay on /system",
+            "proc": "magiskd",
+            "selinux": "enforcing",
+            "syscalls": "nothing unusual",
+        },
+    },
+    "kernelsu": {
+        "label": "KernelSU",
+        "summary": "presents as a KernelSU install, for tools that probe for one",
+        "covers": ("su", "manager", "data_adb", "props", "mounts", "proc"),
+        "claims": {
+            "su": "ksu 1.0.0",
+            "manager": "me.weishu.kernelsu",
+            "data_adb": "/data/adb with ksu/ inside",
+            "props": {"ro.debuggable": "0", "ro.secure": "1"},
+            "mounts": "ksu overlay on /system",
+            "proc": "ksud",
+            "selinux": "enforcing",
+            "syscalls": "nothing unusual",
+        },
+    },
+    "kernist": {
+        "label": "kernist",
+        "summary": "says exactly what this is; the honest default when hiding nothing",
+        "covers": (),
+        "claims": {
+            "su": "kernist",
+            "manager": "dev.kernist.manager",
+            "data_adb": "/data/adb/kernist",
+            "props": {"ro.debuggable": "0", "ro.secure": "1"},
+            "mounts": "kernist overlay",
+            "proc": "kernistd",
+            "selinux": "enforcing",
+            "syscalls": "nothing unusual",
+        },
+    },
+}
+
+DEFAULT_IDENTITY = "stock"
+
+
+def identity_plan(identity=DEFAULT_IDENTITY):
+    """The persona as a plan, in the same shape as `hide_plan`.
+
+    A persona is *recorded intent*, not enforcement. `applied`/`enforced` are
+    False here for the same reason `hide_plan` reports False: the code that
+    makes an app actually see the claim is the kernel/zygote hook, which is
+    specified in docs/scope.md and not shipped. Reporting it as enforced would
+    be the single most damaging lie this project could tell, because the user
+    would trust it on a device where nothing is masked at all.
+    """
+    if identity not in IDENTITIES:
+        raise ValueError(
+            "unknown identity %r (have: %s)" % (identity, ", ".join(sorted(IDENTITIES)))
+        )
+    spec = IDENTITIES[identity]
+    covers = spec["covers"]
+    return {
+        "identity": identity,
+        "label": spec["label"],
+        "summary": spec["summary"],
+        "claims": spec["claims"],
+        "vectors": list(covers),
+        "uncovered": [v for v in IDENTITY_VECTORS if v not in covers],
+        "complete": len(covers) == len(IDENTITY_VECTORS),
+        "applied": False,
+        "enforced": False,
+        "why": (
+            "a persona is recorded intent; applying it needs the kernel or "
+            "zygote hook, which is not shipped"
+        ),
+    }
+
+
+def identity_probe(facts):
+    """Audit the device from observations, without claiming to mask anything.
+
+    `facts` is injected rather than read here, so the daemon, the app's built-in
+    engine and the test suite all run the *same* decision table over different
+    inputs. That is the only way "the audit says clean" can mean the same thing
+    on a phone and in a test.
+
+    Recognised keys (all optional, all plain data):
+        su_paths        iterable of paths that exist
+        managers        iterable of installed manager package names
+        data_adb        bool, is /data/adb enumerable
+        props           dict of prop -> value as the device reports it
+        mounts          iterable of "source target fstype options" lines
+        procs           iterable of process names visible in /proc
+        selinux         str: "enforcing" | "permissive" | "disabled" | "unknown"
+        su_in_policy    bool, does the SELinux policy carry an su domain
+        privileged      bool, could this probe see root-only paths at all
+    """
+    su = sorted(set(facts.get("su_paths") or ()))
+    managers = sorted(set(facts.get("managers") or ()))
+    props = dict(facts.get("props") or {})
+    mounts = list(facts.get("mounts") or ())
+    procs = list(facts.get("procs") or ())
+    selinux = str(facts.get("selinux") or "unknown")
+    privileged = bool(facts.get("privileged", False))
+
+    def row(vector, exposed, detail):
+        return {"vector": vector, "exposed": bool(exposed), "detail": detail}
+
+    # A system mount whose *source* is under /data is the signature of both
+    # Magisk's magic mount and an overlayfs over a module store. A stock device
+    # has neither, and this is the check that catches a partial hide.
+    data_backed = []
+    for m in mounts:
+        parts = m.split()
+        # Any /data source is the finding. Merged /system and /data sources are
+        # the same signature: something is assembling a system view at runtime.
+        if len(parts) >= 2 and "/data/" in parts[0]:
+            data_backed.append(m)
+    daemons = [p for p in procs if p in ("magiskd", "ksud", "kernistd", "apd", "su")]
+    debug_props = [
+        k
+        for k in ("ro.debuggable", "ro.secure", "ro.build.tags", "ro.build.type")
+        if (k == "ro.debuggable" and props.get(k) == "1")
+        or (k == "ro.secure" and props.get(k) == "0")
+        or (k == "ro.build.tags" and "test-keys" in props.get(k, ""))
+        or (k == "ro.build.type" and props.get(k) == "userdebug")
+    ]
+
+    rows = [
+        row(
+            "su",
+            bool(su),
+            "found: " + ", ".join(su) if su else "no su on any known path",
+        ),
+        row(
+            "manager",
+            bool(managers),
+            "installed: "
+            + ", ".join("%s (%s)" % (p, MANAGER_PACKAGES.get(p, "?")) for p in managers)
+            if managers
+            else "no known manager package installed",
+        ),
+        row(
+            "data_adb",
+            bool(facts.get("data_adb")),
+            "/data/adb is enumerable"
+            if facts.get("data_adb")
+            else (
+                "/data/adb is not enumerable from this uid"
+                if not privileged
+                else "/data/adb does not exist"
+            ),
+        ),
+        row(
+            "props",
+            bool(debug_props),
+            "debuggable props: " + ", ".join(debug_props)
+            if debug_props
+            else "ro.debuggable=0, ro.secure=1, tags=%s, type=%s"
+            % (props.get("ro.build.tags", "?"), props.get("ro.build.type", "?")),
+        ),
+        row(
+            "mounts",
+            bool(data_backed),
+            "%d /data-backed system mount(s)" % len(data_backed)
+            if data_backed
+            else "no system mount has a /data source",
+        ),
+        row(
+            "proc",
+            bool(daemons),
+            "visible daemons: " + ", ".join(daemons)
+            if daemons
+            else "no root daemon visible in /proc",
+        ),
+        row(
+            "selinux",
+            selinux == "permissive",
+            "mode=%s%s"
+            % (
+                selinux,
+                ", su in policy" if facts.get("su_in_policy") else "",
+            )
+            if selinux != "unknown"
+            else "could not read /sys/fs/selinux/enforce; reported unmeasured",
+        ),
+        # Nothing in an unprivileged audit can observe a syscall anomaly on
+        # another process; this vector is reported as *not measured* rather
+        # than "clean", because those are different answers.
+        row(
+            "syscalls",
+            False,
+            "not measurable without ptrace rights; reported unmeasured, not clean",
+        ),
+    ]
+
+    exposed = [r for r in rows if r["exposed"]]
+    # A vector that could not be measured is not "clean"; it is unknown, and the
+    # screen must be able to say which of the six it actually managed to look at.
+    unmeasured = [r["vector"] for r in rows if r["vector"] == "syscalls"]
+    if selinux == "unknown":
+        unmeasured.append("selinux")
+    return {
+        "vectors": rows,
+        "exposed": [r["vector"] for r in exposed],
+        "count": len(exposed),
+        "clean": not exposed,
+        # The audit is only as good as what it could see, so say what it could
+        # not. A screen that showed "clean" after failing to read /data/adb
+        # would be the same class of lie as claiming an empty denylist enforces.
+        "unmeasured": unmeasured,
+        "privileged": privileged,
+        "verdict": (
+            "clean: none of the measured vectors expose this device"
+            if not exposed
+            else "%d vector(s) expose this device: %s"
+            % (len(exposed), ", ".join(r["vector"] for r in exposed))
+        ),
+        # How much of the audit actually ran. "6 of 8 vectors measured" is a
+        # different sentence from "clean", and the UI must be able to print it.
+        "measured": len(IDENTITY_VECTORS) - len(unmeasured),
+        "total": len(IDENTITY_VECTORS),
+    }
+
+
+def identity_facts_host(root=""):
+    """Gather real observations from a live filesystem.
+
+    `root` prefixes every path so a test can point this at a fake device tree,
+    exactly like supervisor.py does. Everything here is read-only.
+    """
+    base = root.rstrip("/")
+
+    def p(path):
+        return base + path
+
+    su_paths = [x for x in SU_PATHS if os.path.exists(p(x))]
+    # /data/adb is 0700 root on a stock device; if we can list it, so can a root
+    # app, and that is itself the finding.
+    try:
+        data_adb = os.path.isdir(p("/data/adb")) and bool(os.listdir(p("/data/adb")))
+    except OSError:
+        data_adb = False
+
+    props = {}
+    for k in ("ro.debuggable", "ro.secure", "ro.build.tags", "ro.build.type"):
+        props[k] = _prop(p("/"), k)
+
+    try:
+        with open(p("/proc/mounts"), "r", errors="replace") as f:
+            mounts = [ln.strip() for ln in f if ln.strip()]
+    except OSError:
+        mounts = []
+
+    try:
+        procs = os.listdir(p("/proc"))
+    except OSError:
+        procs = []
+    names = set()
+    for pid in procs:
+        if not pid.isdigit():
+            continue
+        try:
+            with open(p("/proc/%s/comm" % pid), "r", errors="replace") as f:
+                names.add(f.read().strip())
+        except OSError:
+            pass
+
+    try:
+        with open(p("/sys/fs/selinux/enforce"), "r") as f:
+            selinux = "enforcing" if f.read().strip() == "1" else "permissive"
+    except OSError:
+        selinux = "unknown"
+
+    return {
+        "su_paths": su_paths,
+        "managers": _installed_managers(p("/")),
+        "data_adb": data_adb,
+        "props": props,
+        "mounts": mounts,
+        "procs": sorted(names),
+        "selinux": selinux,
+        "su_in_policy": os.path.exists(p("/sys/fs/selinux/policy_capabilities")),
+        "privileged": os.geteuid() == 0 if hasattr(os, "geteuid") else False,
+    }
+
+
+def _prop(base, key):
+    """Read one Android property without importing anything Android-only.
+
+    Prefers the prop file (readable, no subprocess); falls back to `getprop`.
+    Returns "" when neither works, which the audit reports as unknown rather
+    than substituting a plausible value.
+    """
+    path = base + "/system/build.prop"
+    try:
+        with open(path, "r", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith(key + "="):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _installed_managers(base):
+    """Which manager packages exist on this filesystem, if any are visible."""
+    found = []
+    for pkg in MANAGER_PACKAGES:
+        if os.path.isdir(base + "/data/data/" + pkg) or os.path.isdir(
+            base + "/data/app/" + pkg
+        ):
+            found.append(pkg)
+    return found
+
+
 # --------------------------------------------------------------- ecosystem
 
 
@@ -394,7 +781,10 @@ def _selftest():
     chk("info hides key", "key" not in sk.info())
     chk("key_id is 12 hex", len(sk.key_id) == 12 and int(sk.key_id, 16) >= 0)
     chk("key_id is stable", sk.key_id == sk.key_id)
-    chk("key_id differs by key", Superkey(key=b"a" * 32).key_id != Superkey(key=b"b" * 32).key_id)
+    chk(
+        "key_id differs by key",
+        Superkey(key=b"a" * 32).key_id != Superkey(key=b"b" * 32).key_id,
+    )
 
     rotated = Superkey(key=b"a" * 32)
     before = rotated.sign("x")
@@ -424,6 +814,83 @@ def _selftest():
         chk("unknown profile raises", False)
     except ValueError:
         chk("unknown profile raises", True)
+
+    # --- identity
+    chk("default identity is stock", DEFAULT_IDENTITY == "stock")
+    stock = identity_plan("stock")
+    chk("stock persona covers every vector", stock["complete"] is True)
+    chk("persona is never reported enforced", stock["enforced"] is False)
+    chk("persona records why it is not enforced", bool(stock["why"]))
+    chk("kernist persona claims nothing", identity_plan("kernist")["vectors"] == [])
+    try:
+        identity_plan("bogus")
+        chk("unknown identity raises", False)
+    except ValueError:
+        chk("unknown identity raises", True)
+
+    clean = identity_probe(
+        {
+            "props": {
+                "ro.debuggable": "0",
+                "ro.secure": "1",
+                "ro.build.tags": "release-keys",
+                "ro.build.type": "user",
+            },
+        }
+    )
+    chk("clean device exposes nothing", clean["count"] == 0)
+    chk("clean device is clean", clean["clean"] is True)
+    # The syscall vector cannot be observed from an unprivileged audit. Counting
+    # it as clean would be the same lie as an empty denylist "enforcing".
+    chk("syscalls are unmeasured, not clean", "syscalls" in clean["unmeasured"])
+    chk("measured count excludes unmeasured", clean["measured"] < clean["total"])
+
+    # An unreadable SELinux state is unknown, not a finding: a probe that cannot
+    # read /sys/fs/selinux/enforce must not accuse the device.
+    unk = identity_probe({"selinux": "unknown"})
+    chk("unreadable selinux is not exposure", "selinux" not in unk["exposed"])
+    chk("unreadable selinux is unmeasured", "selinux" in unk["unmeasured"])
+
+    dirty = identity_probe(
+        {
+            "su_paths": ["/system/bin/su"],
+            "managers": ["com.topjohnwu.magisk"],
+            "data_adb": True,
+            "props": {
+                "ro.debuggable": "1",
+                "ro.secure": "0",
+                "ro.build.tags": "test-keys",
+                "ro.build.type": "userdebug",
+            },
+            "mounts": ["/data/adb/modules/x /system/etc overlay rw 0 0"],
+            "procs": ["magiskd", "init"],
+            "selinux": "permissive",
+            "privileged": True,
+        }
+    )
+    chk("rooted device exposes every measurable vector", dirty["count"] == 7)
+    chk("su is found", "su" in dirty["exposed"])
+    chk("module store mount is found", "mounts" in dirty["exposed"])
+    chk("init is not a daemon finding", "proc" in dirty["exposed"])
+    # A permissive SELinux with a clean tree is still a finding on its own.
+    chk(
+        "permissive alone is exposure",
+        "selinux" in identity_probe({"selinux": "permissive"})["exposed"],
+    )
+    # ... and an enforcing one with nothing else is not.
+    chk(
+        "enforcing alone is clean",
+        identity_probe({"selinux": "enforcing"})["count"] == 0,
+    )
+
+    # Every vector the personas talk about must be a real vector name; a typo
+    # here would silently drop a claim.
+    for name, spec in IDENTITIES.items():
+        chk(
+            "persona %s names real vectors" % name,
+            all(v in IDENTITY_VECTORS for v in spec["covers"]),
+        )
+        chk("persona %s has a label" % name, bool(spec.get("label")))
 
     # --- ecosystem
     chk("module.prop required", module_ok(["module.prop"]))

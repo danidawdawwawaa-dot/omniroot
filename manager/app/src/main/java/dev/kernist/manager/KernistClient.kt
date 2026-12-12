@@ -614,6 +614,85 @@ class KernistClient(
     suspend fun deniedPackages(): List<String> =
         execJson("hide", "list").let { JSONObject("{\"p\":$it}").optJSONArray("p").toStringList() }
 
+    // ---------------------------------------------------------------- identity
+
+    data class IdentityVector(
+        val vector: String,
+        val exposed: Boolean,
+        val detail: String,
+    )
+
+    data class IdentityAudit(
+        val vectors: List<IdentityVector>,
+        val exposed: List<String>,
+        val unmeasured: List<String>,
+        val clean: Boolean,
+        val measured: Int,
+        val total: Int,
+        val verdict: String,
+    ) {
+        companion object {
+            fun of(o: JSONObject): IdentityAudit {
+                val vs = o.optJSONArray("vectors")
+                val rows = (0 until (vs?.length() ?: 0)).map { i ->
+                    val r = vs!!.getJSONObject(i)
+                    IdentityVector(
+                        vector = r.optString("vector"),
+                        exposed = r.optBoolean("exposed"),
+                        detail = r.optString("detail"),
+                    )
+                }
+                return IdentityAudit(
+                    vectors = rows,
+                    exposed = o.optJSONArray("exposed").toStringList(),
+                    unmeasured = o.optJSONArray("unmeasured").toStringList(),
+                    clean = o.optBoolean("clean"),
+                    measured = o.optInt("measured"),
+                    total = o.optInt("total", Secure.IDENTITY_VECTORS.size),
+                    verdict = o.optString("verdict"),
+                )
+            }
+        }
+    }
+
+    data class IdentityPlan(
+        val identity: String,
+        val label: String,
+        val vectors: List<String>,
+        val uncovered: List<String>,
+        val complete: Boolean,
+        val enforced: Boolean,
+        val why: String,
+    ) {
+        companion object {
+            fun of(o: JSONObject) = IdentityPlan(
+                identity = o.optString("identity", Secure.DEFAULT_IDENTITY),
+                label = o.optString("label", "?"),
+                vectors = o.optJSONArray("vectors").toStringList(),
+                uncovered = o.optJSONArray("uncovered").toStringList(),
+                complete = o.optBoolean("complete"),
+                enforced = o.optBoolean("enforced"),
+                why = o.optString("why"),
+            )
+        }
+    }
+
+    /** The active persona plus a live audit of the device. */
+    suspend fun identityStatus(): Pair<IdentityPlan, IdentityAudit> {
+        val o = JSONObject(execJson("identity", "status"))
+        return IdentityPlan.of(o.optJSONObject("plan") ?: JSONObject()) to
+            IdentityAudit.of(o.optJSONObject("audit") ?: JSONObject())
+    }
+
+    /** Audit only, without the persona in the way. */
+    suspend fun identityAudit(): IdentityAudit =
+        IdentityAudit.of(JSONObject(execJson("identity", "audit")))
+
+    suspend fun setIdentity(name: String): IdentityPlan =
+        IdentityPlan.of(
+            JSONObject(execJson("identity", "set", name)).optJSONObject("plan") ?: JSONObject(),
+        )
+
     // ------------------------------------------------------------- ecosystem
 
     data class Ecosystem(
@@ -817,7 +896,14 @@ class KernistClient(
     }
 }
 
-private fun JSONArray?.toStringList(): List<String> {
+/**
+ * `JSONArray` -> `List<String>`, skipping blanks.
+ *
+ * `internal`, not `private`: [LocalState] parses the same daemon shapes and must
+ * use the same reading of them. Two copies of this would be two different
+ * opinions about what an empty array means.
+ */
+internal fun JSONArray?.toStringList(): List<String> {
     if (this == null) return emptyList()
     return (0 until length()).map { optString(it, "") }.filter { it.isNotEmpty() }
 }

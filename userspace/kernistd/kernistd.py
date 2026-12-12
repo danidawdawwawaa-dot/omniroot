@@ -309,6 +309,43 @@ class State:
             "plan": engines.hide_plan(profile, self.denied()),
         }
 
+    # ------------------------------------------------------------- identity
+    #
+    # `hide` says what to suppress for a given app. `identity` is the other
+    # half: what an app measures, which persona the device claims, and what
+    # still leaks right now. Two commands, because "audit" and "set" are
+    # different questions and merging them would hide the audit behind a write.
+
+    def identity(self):
+        try:
+            with open(self.p("identity.json")) as f:
+                name = json.load(f).get("identity")
+            if name in engines.IDENTITIES:
+                return name
+        except (OSError, ValueError):
+            pass
+        return engines.DEFAULT_IDENTITY
+
+    def set_identity(self, name):
+        if name not in engines.IDENTITIES:
+            raise ValueError(
+                "unknown identity %r (have: %s)"
+                % (name, ", ".join(sorted(engines.IDENTITIES)))
+            )
+        self._write_json("identity.json", {"identity": name})
+        return {"identity": name, "plan": engines.identity_plan(name)}
+
+    def identity_status(self, root=""):
+        """Persona plus a live audit, in one answer."""
+        name = self.identity()
+        return {
+            "identity": name,
+            "plan": engines.identity_plan(name),
+            "audit": engines.identity_probe(
+                engines.identity_facts_host(root or self.root)
+            ),
+        }
+
     def deny(self, pkg, on=True):
         cur = self.denied()
         if on:
@@ -1033,6 +1070,15 @@ def main(argv=None):
     hd.add_argument("action", choices=["status", "profile", "deny", "allow", "list"])
     hd.add_argument("arg", nargs="?")
 
+    idp = sub.add_parser("identity")
+    idp.add_argument(
+        "action",
+        choices=["status", "profiles", "set", "audit"],
+        default="status",
+        nargs="?",
+    )
+    idp.add_argument("arg", nargs="?")
+
     sub.add_parser("ecosystem")
 
     a = ap.parse_args(argv)
@@ -1217,7 +1263,10 @@ def _run(ap, a):
             )
         elif a.action == "profile":
             if not a.arg:
-                ap.error("hide profile needs a name: %s" % ", ".join(sorted(engines.HIDE_PROFILES)))
+                ap.error(
+                    "hide profile needs a name: %s"
+                    % ", ".join(sorted(engines.HIDE_PROFILES))
+                )
             print(json.dumps(st.set_hide_profile(a.arg), indent=2))
         elif a.action == "deny":
             if not a.arg:
@@ -1229,6 +1278,41 @@ def _run(ap, a):
             print(json.dumps(st.deny(a.arg, False), indent=2))
         else:
             print(json.dumps(sorted(st.denied()), indent=2))
+    elif a.cmd == "identity":
+        if a.action in (None, "status"):
+            print(json.dumps(st.identity_status(), indent=2))
+        elif a.action == "audit":
+            # Audit only: facts in, verdict out, no persona in the way.
+            facts = engines.identity_facts_host()
+            print(json.dumps(engines.identity_probe(facts), indent=2))
+        elif a.action == "profiles":
+            print(
+                json.dumps(
+                    {
+                        "default": engines.DEFAULT_IDENTITY,
+                        "active": st.identity(),
+                        "profiles": {
+                            k: {
+                                "label": v["label"],
+                                "summary": v["summary"],
+                                "covers": len(v["covers"]),
+                                "of": len(engines.IDENTITY_VECTORS),
+                            }
+                            for k, v in engines.IDENTITIES.items()
+                        },
+                        "vectors": dict(engines.IDENTITY_VECTORS),
+                        "packages": engines.MANAGER_PACKAGES,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            if not a.arg:
+                ap.error(
+                    "identity set needs a name: %s"
+                    % ", ".join(sorted(engines.IDENTITIES))
+                )
+            print(json.dumps(st.set_identity(a.arg), indent=2))
     elif a.cmd == "ecosystem":
         print(json.dumps(engines.module_spec(), indent=2))
     return 0

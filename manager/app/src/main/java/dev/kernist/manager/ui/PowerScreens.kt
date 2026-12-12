@@ -13,7 +13,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -32,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.kernist.manager.KernistClient
 import dev.kernist.manager.core.Secure
@@ -418,6 +418,199 @@ fun HidingScreen(
                             ) { Text("Allow") }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * What an app can measure about this device, and which persona it claims.
+ *
+ * This is the counterweight to the Hiding screen. Hiding answers "what do we
+ * suppress"; this answers "what can still be seen", and the audit runs for real
+ * against this device rather than showing a badge. A screen that reported
+ * "clean" after failing to read a vector would repeat exactly the lie that an
+ * empty denylist used to tell.
+ */
+@Composable
+fun IdentityScreen(
+    client: KernistClient,
+    onMessage: (UiMessage) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var plan by remember { mutableStateOf<KernistClient.IdentityPlan?>(null) }
+    var audit by remember { mutableStateOf<KernistClient.IdentityAudit?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    suspend fun reload() {
+        runCatching {
+            val (p, a) = client.identityStatus()
+            plan = p
+            audit = a
+        }.onFailure { onMessage(UiMessage(it.message ?: "identity unavailable", true)) }
+    }
+
+    LaunchedEffect(Unit) { reload() }
+
+    Column(
+        modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader("Audit")
+                Text(
+                    "Run against this device right now, unprivileged. This is what a " +
+                        "root-aware app can see about it — the same probes, not a badge.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                val a = audit
+                if (a == null) {
+                    Text("measuring…", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            if (a.clean) OmniIcons.Ok else OmniIcons.Warn,
+                            contentDescription = null,
+                            tint = if (a.clean) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.error,
+                        )
+                        Text(
+                            a.verdict,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    Text(
+                        "${a.measured} of ${a.total} vectors measured" +
+                            if (a.unmeasured.isEmpty()) ""
+                            else " — unmeasured: ${a.unmeasured.joinToString(", ")}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    for (v in a.vectors) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                when {
+                                    v.exposed -> OmniIcons.Warn
+                                    v.vector in a.unmeasured -> OmniIcons.Lock
+                                    else -> OmniIcons.Ok
+                                },
+                                contentDescription = null,
+                                tint = when {
+                                    v.exposed -> MaterialTheme.colorScheme.error
+                                    v.vector in a.unmeasured -> MaterialTheme.colorScheme.tertiary
+                                    else -> MaterialTheme.colorScheme.primary
+                                },
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                            Column {
+                                Text(
+                                    v.vector,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                                Text(
+                                    v.detail,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                busy = true
+                                reload()
+                                busy = false
+                            }
+                        },
+                        enabled = !busy,
+                    ) { Text("Re-run audit") }
+                }
+            }
+        }
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader("Persona")
+                val p = plan
+                if (p != null) {
+                    // Said first, and plainly, because it is the truth: the
+                    // persona is recorded intent. Nothing masks the device yet.
+                    Text(
+                        "Not enforced on this build. ${p.why}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                    )
+                }
+                Text(
+                    "A persona is what the device claims when an app runs one of the " +
+                        "probes above. \"Stock retail\" claims nothing.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                for ((id, label) in Secure.IDENTITY_LABELS) {
+                    val covers = Secure.IDENTITIES[id]?.size ?: 0
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = plan?.identity == id,
+                            onClick = {
+                                scope.launch {
+                                    busy = true
+                                    runCatching { client.setIdentity(id) }
+                                        .onSuccess {
+                                            onMessage(UiMessage("Persona: $label"))
+                                            reload()
+                                        }
+                                        .onFailure {
+                                            onMessage(UiMessage(it.message ?: "failed", true))
+                                        }
+                                    busy = false
+                                }
+                            },
+                            enabled = !busy,
+                        )
+                        Column {
+                            Text(label, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "$covers of ${Secure.IDENTITY_VECTORS.size} vectors claimed",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader("Manager packages")
+                Text(
+                    "The package names an app checks for. Enumerated from " +
+                        "PackageManager at grant time, not stored as a string list " +
+                        "somewhere else.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                for ((pkg, label) in Secure.MANAGER_PACKAGES) {
+                    DetailRow(pkg, label, mono = true)
                 }
             }
         }

@@ -2,6 +2,7 @@ package dev.kernist.manager.core
 
 import org.json.JSONArray
 import org.json.JSONObject
+import dev.kernist.manager.toStringList
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -59,6 +60,7 @@ class LocalState(private val root: File) {
     private val storeDir get() = File(root, "store")
     private val hideFile get() = File(root, "hide.json")
     private val denyFile get() = File(root, "deny.json")
+    private val identityFile get() = File(root, "identity.json")
     private val superkeyFile get() = File(root, "superkey")
     private val bootImgDir get() = File(root, "boot-images")
 
@@ -123,6 +125,150 @@ class LocalState(private val root: File) {
             .put("packages", JSONArray(cur.sorted()))
             .put("plan", Secure.hidePlan(hideProfile(), cur))
     }
+
+    // -------------------------------------------------------------- identity
+
+    fun identity(): String {
+        val id = readJson(identityFile).optString("identity", "")
+        return if (id in Secure.IDENTITIES) id else Secure.DEFAULT_IDENTITY
+    }
+
+    fun setIdentity(name: String): JSONObject {
+        val plan = Secure.identityPlan(name) // validates before writing
+        writeJson(identityFile, JSONObject().put("identity", name))
+        event("identity", "identity" to name)
+        return JSONObject().put("identity", name).put("plan", plan)
+    }
+
+    /**
+     * Gather real observations from this device.
+     *
+     * Deliberately conservative: everything here is a read that either succeeds
+     * or is reported as unknown. Nothing is inferred from the app's own state,
+     * because "the app knows it is installed" is not evidence about the device.
+     */
+    fun identityFacts(): JSONObject {
+        val suPaths = Secure.SU_PATHS.filter { runCatching { File(it).exists() }.getOrDefault(false) }
+
+        // /data/adb is 0700 root on a stock device -- being able to list it is
+        // itself the finding, so "cannot read" is the normal answer.
+        val dataAdb = runCatching {
+            val d = File("/data/adb")
+            d.isDirectory && (d.list()?.isNotEmpty() == true)
+        }.getOrDefault(false)
+
+        val props = linkedMapOf<String, String>()
+        for (k in listOf("ro.debuggable", "ro.secure", "ro.build.tags", "ro.build.type")) {
+            props[k] = runCatching { systemProp(k) }.getOrDefault("")
+        }
+
+        val mounts = runCatching {
+            File("/proc/mounts").readLines().filter { it.isNotBlank() }
+        }.getOrDefault(emptyList())
+
+        val procs = runCatching { processNames() }.getOrDefault(emptyList())
+
+        val selinux = runCatching {
+            when (File("/sys/fs/selinux/enforce").readText().trim()) {
+                "1" -> "enforcing"
+                "0" -> "permissive"
+                else -> "unknown"
+            }
+        }.getOrDefault("unknown")
+
+        val managers = Secure.MANAGER_PACKAGES.keys.filter { installed(it) }
+
+        return JSONObject()
+            .put("su_paths", JSONArray(suPaths))
+            .put("managers", JSONArray(managers))
+            .put("data_adb", dataAdb)
+            .put("props", JSONObject(props as Map<*, *>))
+            .put("mounts", JSONArray(mounts))
+            .put("procs", JSONArray(procs))
+            .put("selinux", selinux)
+            .put("su_in_policy", runCatching {
+                File("/sys/fs/selinux/policy_capabilities").exists()
+            }.getOrDefault(false))
+            .put("privileged", runCatching { File("/system/bin/su").canExecute() || isRootUid() }
+                .getOrDefault(false))
+    }
+
+    fun identityStatus(): JSONObject = JSONObject()
+        .put("identity", identity())
+        .put("plan", Secure.identityPlan(identity()))
+        .put("audit", identityProbeJson())
+
+    /** Run the audit over freshly gathered facts. */
+    fun identityProbeJson(): JSONObject {
+        val f = identityFacts()
+        return Secure.identityProbe(
+            suPaths = f.optJSONArray("su_paths").toStringList(),
+            managers = f.optJSONArray("managers").toStringList(),
+            dataAdb = f.optBoolean("data_adb"),
+            props = f.optJSONObject("props")?.let { o ->
+                o.keys().asSequence().associateWith { o.optString(it) }
+            } ?: emptyMap(),
+            mounts = f.optJSONArray("mounts").toStringList(),
+            procs = f.optJSONArray("procs").toStringList(),
+            selinux = f.optString("selinux", "unknown"),
+            suInPolicy = f.optBoolean("su_in_policy"),
+            privileged = f.optBoolean("privileged"),
+        )
+    }
+
+    fun identityProfilesJson(): String {
+        val profiles = JSONObject()
+        for ((k, v) in Secure.IDENTITIES) {
+            profiles.put(
+                k,
+                JSONObject()
+                    .put("label", Secure.IDENTITY_LABELS[k] ?: k)
+                    .put("covers", v.size)
+                    .put("of", Secure.IDENTITY_VECTORS.size),
+            )
+        }
+        return JSONObject()
+            .put("default", Secure.DEFAULT_IDENTITY)
+            .put("active", identity())
+            .put("profiles", profiles)
+            .put("vectors", JSONObject(Secure.IDENTITY_VECTORS as Map<*, *>))
+            .put("packages", JSONObject(Secure.MANAGER_PACKAGES as Map<*, *>))
+            .toString(2)
+    }
+
+    /** Read a system property without a shell: the app can read the prop file. */
+    private fun systemProp(key: String): String {
+        // /system/build.prop is world-readable; /proc/... is not needed.
+        for (p in listOf("/system/build.prop", "/vendor/build.prop", "/product/build.prop")) {
+            runCatching {
+                File(p).useLines { lines ->
+                    lines.firstOrNull { it.startsWith("$key=") }
+                        ?.substringAfter("=")?.trim()?.let { return it }
+                }
+            }
+        }
+        return ""
+    }
+
+    /** Process names visible in /proc, for the daemon check. */
+    private fun processNames(): List<String> {
+        val out = mutableListOf<String>()
+        val proc = File("/proc")
+        for (pid in proc.list() ?: emptyArray()) {
+            if (!pid.all { it.isDigit() }) continue
+            runCatching {
+                File("/proc/$pid/comm").readText().trim().ifEmpty { null }
+            }.getOrNull()?.let { out += it }
+        }
+        return out.distinct()
+    }
+
+    private fun installed(pkg: String): Boolean =
+        runCatching { File("/data/data/$pkg").isDirectory || File("/data/app/$pkg").isDirectory }
+            .getOrDefault(false)
+
+    private fun isRootUid(): Boolean =
+        runCatching { android.os.Process.myUid() == 0 }.getOrDefault(false)
 
     // ------------------------------------------------------------ ecosystem
 
@@ -830,6 +976,16 @@ class LocalState(private val root: File) {
                 else -> throw IllegalArgumentException("hide $action")
             }
             "ecosystem" -> ecosystemJson()
+            "identity" -> when (action) {
+                "audit" -> identityProbeJson().toString(2)
+                "profiles" -> identityProfilesJson()
+                "set" -> {
+                    val name = args.getOrNull(2)
+                        ?: throw IllegalArgumentException("identity set needs a name")
+                    setIdentity(name).toString(2)
+                }
+                else -> identityStatus().toString(2)
+            }
             "boot-image" -> when (action) {
                 "list" -> listBootImages()
                 "inspect" -> {

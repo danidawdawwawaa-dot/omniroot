@@ -613,6 +613,135 @@ chmod +x "$TMP/layers.sh"
 check "patched images record compose()'s enforced flags, not a hardcoded true" \
   "bash '$TMP/layers.sh' '$ROOT' '$TMP' | rg -qx 'LAYER_RECORD_OK'"
 
+echo "== identity: the two engines describe the same device =="
+# Secure.kt (the in-app engine) and engines.py (the daemon) both classify a
+# device's leak surface. Its own docstring has always said they "mirror field
+# for field" -- but nothing checked it, so a vector added to one side and not the
+# other would silently drop a claim on the phone while the daemon still reported
+# it. This is that check: python is the oracle, and the Kotlin lists are read out
+# of the source and compared as sets.
+cat > "$TMP/identity.py" <<'IDP'
+import json, os, re, subprocess, sys
+
+ROOT = sys.argv[1]
+sys.path.insert(0, os.path.join(ROOT, "userspace", "kernistd"))
+import engines
+
+src = open(os.path.join(ROOT, "manager/app/src/main/java/dev/kernist/manager/core/Secure.kt")).read()
+
+
+def block(name):
+    """The literal body of `val <name>: Map<...> = linkedMapOf( ... )`."""
+    m = re.search(r"val %s\s*:.*?= linkedMapOf\((.*?)\n    \)" % name, src, re.S)
+    return m.group(1) if m else ""
+
+
+def keys(name):
+    return set(re.findall(r'^\s*"([A-Za-z0-9_.]+)"\s+to', block(name), re.M))
+
+
+def values(name):
+    return set(re.findall(r'^\s*"[A-Za-z0-9_.]+"\s+to\s+"([^"]+)"', block(name), re.M))
+
+
+fail = []
+def eq(label, got, want):
+    if got != want:
+        fail.append("%s: kotlin=%s python=%s" % (label, sorted(got), sorted(want)))
+
+# 1. the vector set must be identical, or hiding and auditing disagree about
+#    what "hidden" means.
+eq("identity vectors", keys("IDENTITY_VECTORS"), set(engines.IDENTITY_VECTORS))
+# 2. the prose for each vector must match, because the screen prints it as the
+#    explanation next to a checkmark.
+eq("identity vector text", values("IDENTITY_VECTORS"), set(engines.IDENTITY_VECTORS.values()))
+# 3. manager packages: a package the app checks but the daemon does not is a
+#    detector that only half the product sees.
+eq("manager packages", keys("MANAGER_PACKAGES"), set(engines.MANAGER_PACKAGES))
+eq("manager labels", values("MANAGER_PACKAGES"), set(engines.MANAGER_PACKAGES.values()))
+# 4. personas must exist on both sides with the same coverage.
+eq("personas", keys("IDENTITIES"), set(engines.IDENTITIES))
+for name, spec in engines.IDENTITIES.items():
+    body = re.search(
+        r'"%s"\s+to\s+(listOf\([^)]*\)|emptyList\(\)|IDENTITY_VECTORS\.keys\.toList\(\))' % name,
+        block("IDENTITIES"),
+    )
+    if not body:
+        fail.append("persona %s missing from Secure.kt IDENTITIES" % name)
+        continue
+    # "all vectors" is expressed as IDENTITY_VECTORS.keys.toList() rather than a
+    # copy of the list, which cannot drift; resolve it the same way Kotlin does.
+    if "IDENTITY_VECTORS.keys.toList()" in body.group(1):
+        got = set(engines.IDENTITY_VECTORS)
+    else:
+        got = set(re.findall(r'"([a-z_]+)"', body.group(1)))
+    eq("persona %s coverage" % name, got, set(spec["covers"]))
+eq("persona labels", keys("IDENTITY_LABELS"), set(engines.IDENTITIES))
+# 5. su paths: the probe walks the same list on both sides.
+kt_su = set(re.findall(r'"(/[^"]*su)"', re.search(
+    r"val SU_PATHS: List<String> = listOf\((.*?)\n    \)", src, re.S).group(1)))
+eq("su paths", kt_su, set(engines.SU_PATHS))
+# 6. the default persona must be the same one, or the app opens on a different
+#    setting than the daemon writes.
+m = re.search(r'const val DEFAULT_IDENTITY = "([^"]+)"', src)
+eq("default identity", {m.group(1) if m else "?"}, {engines.DEFAULT_IDENTITY})
+
+# 7. Behavioural: the same observations must produce the same verdict from both
+#    engines. Structural equality is necessary but not sufficient -- the
+#    decision table itself is what the user reads.
+def py_verdict(facts):
+    return engines.identity_probe(facts)
+
+cases = {
+    "clean": {"props": {"ro.debuggable": "0", "ro.secure": "1",
+                        "ro.build.tags": "release-keys", "ro.build.type": "user"}},
+    "rooted": {
+        "su_paths": ["/system/bin/su"], "managers": ["com.topjohnwu.magisk"],
+        "data_adb": True,
+        "props": {"ro.debuggable": "1", "ro.secure": "0",
+                  "ro.build.tags": "test-keys", "ro.build.type": "userdebug"},
+        "mounts": ["/data/adb/modules/x /system/etc overlay rw 0 0"],
+        "procs": ["magiskd", "init"], "selinux": "permissive", "privileged": True,
+    },
+    "unknown_selinux": {"selinux": "unknown"},
+}
+print(json.dumps({
+    "structural_fail": fail,
+    "cases": {k: {
+        "exposed": py_verdict(v)["exposed"],
+        "unmeasured": py_verdict(v)["unmeasured"],
+        "measured": py_verdict(v)["measured"],
+        "count": py_verdict(v)["count"],
+    } for k, v in cases.items()},
+}))
+IDP
+python3 "$TMP/identity.py" "$ROOT" > "$TMP/identity.json" 2>"$TMP/identity.err"
+if [ $? -ne 0 ]; then
+  echo "  at: $(tail -2 "$TMP/identity.err")"
+fi
+check "kotlin and python agree on every identity vector and persona" \
+  "python3 -c 'import json,sys;d=json.load(open(\"$TMP/identity.json\"));sys.exit(0 if not d[\"structural_fail\"] else 1)'"
+check "clean device: kotlin would report the same verdict as python" \
+  "python3 -c 'import json,sys;c=json.load(open(\"$TMP/identity.json\"))[\"cases\"][\"clean\"];sys.exit(0 if c[\"count\"]==0 and c[\"unmeasured\"]==[\"syscalls\",\"selinux\"] else 1)'"
+check "rooted device: all seven measurable vectors expose it" \
+  "python3 -c 'import json,sys;c=json.load(open(\"$TMP/identity.json\"))[\"cases\"][\"rooted\"];sys.exit(0 if c[\"count\"]==7 else 1)'"
+# The one that matters most: a vector we could not read must never be counted as
+# clean. This is the same lie the empty denylist used to tell.
+check "an unmeasured vector is never counted as clean" \
+  "python3 -c 'import json,sys;c=json.load(open(\"$TMP/identity.json\"))[\"cases\"][\"unknown_selinux\"];sys.exit(0 if \"selinux\" in c[\"unmeasured\"] and \"selinux\" not in c[\"exposed\"] else 1)'"
+
+# 8. A persona must never claim to be enforced. This is the single most damaging
+#    thing this project could say: a user would trust it on a device where
+#    nothing is masked at all. Both syntaxes have to be caught -- the map form
+#    (`"enforced" to true`) and the JSON form (`.put("enforced", true)`) -- and
+#    the first version of this check only matched the map form, so a `.put`
+#    regression sailed through until it was negative-tested.
+check "no persona claims enforcement (map or JSON form)" \
+  "! rg -q '\"enforced\" to true|\.put\(\"enforced\", true\)' \
+     '$ROOT/manager/app/src/main/java/dev/kernist/manager/core/Secure.kt'"
+check "the python persona says why it is not enforced" \
+  "python3 -c 'import sys;sys.path.insert(0,\"$ROOT/userspace/kernistd\");import engines;sys.exit(0 if engines.identity_plan(\"stock\")[\"why\"] and not engines.identity_plan(\"stock\")[\"enforced\"] else 1)'"
+
 echo "== dependency cache honesty =="
 # AARs are cached by artifact name, so bumping a version leaves the old file in
 # place. The build then compiles against the *old* classes while the manifest

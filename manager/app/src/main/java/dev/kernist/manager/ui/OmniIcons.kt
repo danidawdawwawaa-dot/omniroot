@@ -175,4 +175,23 @@ object OmniIcons {
                 "5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z",
         )
     }
+
+    /** Fingerprint: the identity screen — what an app measures about this device. */
+    val Fingerprint: ImageVector by lazy {
+        vector(
+            "VerifiedUser",
+            "M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 10.99h7" +
+                "c-.53 4.12-3.28 7.79-7 8.94V12H5V6.3l7-3.11v8.8z",
+        )
+    }
+
+    /** Lock: what still leaks / the audit result. */
+    val Lock: ImageVector by lazy {
+        vector(
+            "Lock",
+            "M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 " +
+                "2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zM9 6c0-1.66 1.34-3 3-3s3 1.34 3 3v2H9V6z" +
+                "m3 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z",
+        )
+    }
 }

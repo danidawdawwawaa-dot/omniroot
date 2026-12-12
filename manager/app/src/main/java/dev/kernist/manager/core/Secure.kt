@@ -145,6 +145,210 @@ object Secure {
             .put("enforcing", denied.isNotEmpty() && vectors.isNotEmpty())
     }
 
+    // ---------------------------------------------------------------- identity
+
+    /**
+     * What an app measures, and what this device currently answers.
+     *
+     * Mirrors `engines.IDENTITY_VECTORS` / `IDENTITIES` / `identity_probe`. The
+     * lists are the parity surface: `scripts/check-contract.py` reads these
+     * exact strings out of the daemon's `identity profiles` command and
+     * compares them, so a vector added on one side and not the other fails a
+     * test instead of silently dropping a claim on the phone.
+     */
+    val IDENTITY_VECTORS: Map<String, String> = linkedMapOf(
+        "su" to "su binary reachable on PATH or a well-known root path",
+        "manager" to "a root manager package visible to PackageManager",
+        "data_adb" to "/data/adb and its contents enumerable",
+        "props" to "ro.debuggable, ro.secure, ro.build.tags / ro.build.type",
+        "mounts" to "system mounts backed by /data (overlay, bind, tmpfs)",
+        "proc" to "root daemon processes and their init.svc.* entries",
+        "selinux" to "SELinux enforcing state and whether su is in the policy",
+        "syscalls" to "setuid/prctl/ptrace from an unprivileged uid",
+    )
+
+    val MANAGER_PACKAGES: Map<String, String> = linkedMapOf(
+        "com.topjohnwu.magisk" to "Magisk",
+        "me.weishu.kernelsu" to "KernelSU",
+        "me.bmax.apatch" to "APatch",
+        "dev.kernist.manager" to "kernist",
+    )
+
+    /** Paths a su probe walks. Expected to fail on a clean device. */
+    val SU_PATHS: List<String> = listOf(
+        "/system/bin/su",
+        "/system/xbin/su",
+        "/sbin/su",
+        "/su/bin/su",
+        "/data/local/bin/su",
+        "/data/local/xbin/su",
+        "/system/sd/xbin/su",
+        "/system/bin/failsafe/su",
+    )
+
+    /** Personas, with the vectors each one claims to cover. */
+    val IDENTITIES: Map<String, List<String>> = linkedMapOf(
+        "stock" to IDENTITY_VECTORS.keys.toList(),
+        "magisk" to listOf("su", "manager", "data_adb", "props", "mounts", "proc"),
+        "kernelsu" to listOf("su", "manager", "data_adb", "props", "mounts", "proc"),
+        "kernist" to emptyList(),
+    )
+
+    val IDENTITY_LABELS: Map<String, String> = linkedMapOf(
+        "stock" to "Stock retail",
+        "magisk" to "Magisk",
+        "kernelsu" to "KernelSU",
+        "kernist" to "kernist",
+    )
+
+    const val DEFAULT_IDENTITY = "stock"
+
+    /**
+     * The persona as a plan — same shape and same honesty as [hidePlan].
+     *
+     * `enforced` is always false: applying the claim needs the kernel or zygote
+     * hook, which is not shipped. This is the one place the project could lie
+     * catastrophically, so it does not.
+     */
+    fun identityPlan(identity: String): JSONObject {
+        val vectors = IDENTITIES[identity]
+            ?: throw IllegalArgumentException(
+                "unknown identity '$identity' (have: ${IDENTITIES.keys.sorted().joinToString(", ")})",
+            )
+        return JSONObject()
+            .put("identity", identity)
+            .put("label", IDENTITY_LABELS[identity] ?: identity)
+            .put("vectors", JSONArray(vectors))
+            .put("uncovered", JSONArray(IDENTITY_VECTORS.keys.filter { it !in vectors }))
+            .put("complete", vectors.size == IDENTITY_VECTORS.size)
+            .put("applied", false)
+            .put("enforced", false)
+            .put(
+                "why",
+                "a persona is recorded intent; applying it needs the kernel or " +
+                    "zygote hook, which is not shipped",
+            )
+    }
+
+    /**
+     * Audit the device from observations. Same decision table as
+     * `engines.identity_probe`, so the phone and the suite agree.
+     */
+    fun identityProbe(
+        suPaths: Collection<String> = emptyList(),
+        managers: Collection<String> = emptyList(),
+        dataAdb: Boolean = false,
+        props: Map<String, String> = emptyMap(),
+        mounts: Collection<String> = emptyList(),
+        procs: Collection<String> = emptyList(),
+        selinux: String = "unknown",
+        suInPolicy: Boolean = false,
+        privileged: Boolean = false,
+    ): JSONObject {
+        val rows = JSONArray()
+
+        fun row(vector: String, exposed: Boolean, detail: String) {
+            rows.put(JSONObject().put("vector", vector).put("exposed", exposed).put("detail", detail))
+        }
+
+        val dataBacked = mounts.filter { m ->
+            val parts = m.trim().split(Regex("\\s+"))
+            parts.size >= 2 && parts[0].contains("/data/")
+        }
+        val daemons = procs.filter { it in setOf("magiskd", "ksud", "kernistd", "apd", "su") }
+        val debugProps = listOf("ro.debuggable", "ro.secure", "ro.build.tags", "ro.build.type")
+            .filter { k ->
+                (k == "ro.debuggable" && props[k] == "1") ||
+                    (k == "ro.secure" && props[k] == "0") ||
+                    (k == "ro.build.tags" && props[k]?.contains("test-keys") == true) ||
+                    (k == "ro.build.type" && props[k] == "userdebug")
+            }
+
+        row(
+            "su",
+            suPaths.isNotEmpty(),
+            if (suPaths.isNotEmpty()) "found: ${suPaths.sorted().joinToString(", ")}"
+            else "no su on any known path",
+        )
+        row(
+            "manager",
+            managers.isNotEmpty(),
+            if (managers.isNotEmpty()) {
+                "installed: " + managers.sorted().joinToString(", ") {
+                    "$it (${MANAGER_PACKAGES[it] ?: "?"})"
+                }
+            } else "no known manager package installed",
+        )
+        row(
+            "data_adb",
+            dataAdb,
+            when {
+                dataAdb -> "/data/adb is enumerable"
+                !privileged -> "/data/adb is not enumerable from this uid"
+                else -> "/data/adb does not exist"
+            },
+        )
+        row(
+            "props",
+            debugProps.isNotEmpty(),
+            if (debugProps.isNotEmpty()) "debuggable props: ${debugProps.joinToString(", ")}"
+            else "ro.debuggable=0, ro.secure=1, tags=${props["ro.build.tags"] ?: "?"}, " +
+                "type=${props["ro.build.type"] ?: "?"}",
+        )
+        row(
+            "mounts",
+            dataBacked.isNotEmpty(),
+            if (dataBacked.isNotEmpty()) "${dataBacked.size} /data-backed system mount(s)"
+            else "no system mount has a /data source",
+        )
+        row(
+            "proc",
+            daemons.isNotEmpty(),
+            if (daemons.isNotEmpty()) "visible daemons: ${daemons.joinToString(", ")}"
+            else "no root daemon visible in /proc",
+        )
+        // An unreadable enforcing flag is unknown, not a finding: a probe that
+        // cannot read /sys/fs/selinux/enforce must not accuse the device.
+        row(
+            "selinux",
+            selinux == "permissive",
+            if (selinux == "unknown") {
+                "could not read /sys/fs/selinux/enforce; reported unmeasured"
+            } else {
+                "mode=$selinux" + if (suInPolicy) ", su in policy" else ""
+            },
+        )
+        row(
+            "syscalls",
+            false,
+            "not measurable without ptrace rights; reported unmeasured, not clean",
+        )
+
+        val exposed = mutableListOf<String>()
+        for (i in 0 until rows.length()) {
+            if (rows.getJSONObject(i).optBoolean("exposed")) {
+                exposed += rows.getJSONObject(i).optString("vector")
+            }
+        }
+        val unmeasured = mutableListOf("syscalls")
+        if (selinux == "unknown") unmeasured += "selinux"
+
+        return JSONObject()
+            .put("vectors", rows)
+            .put("exposed", JSONArray(exposed))
+            .put("count", exposed.size)
+            .put("clean", exposed.isEmpty())
+            .put("unmeasured", JSONArray(unmeasured))
+            .put("privileged", privileged)
+            .put("measured", IDENTITY_VECTORS.size - unmeasured.size)
+            .put("total", IDENTITY_VECTORS.size)
+            .put(
+                "verdict",
+                if (exposed.isEmpty()) "clean: none of the measured vectors expose this device"
+                else "${exposed.size} vector(s) expose this device: ${exposed.joinToString(", ")}",
+            )
+    }
+
     // ------------------------------------------------------------- ecosystem
 
     fun moduleSpec(): JSONObject = JSONObject()
