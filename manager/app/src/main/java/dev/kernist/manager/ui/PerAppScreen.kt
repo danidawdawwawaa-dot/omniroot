@@ -208,6 +208,27 @@ fun PerAppScreen(
                                                 }
                                             },
                                         ) { Text(if (a.denied) "Unhide" else "Hide") }
+                                        // One tap does what a gamer actually wants before a
+                                        // session: strongest profile + deny this app. Two
+                                        // separate screens otherwise, and a half-done setup
+                                        // is the difference between a game launching and a
+                                        // "device is rooted" screen.
+                                        TextButton(
+                                            enabled = !busy && !a.isProtected(),
+                                            onClick = {
+                                                scope.launch {
+                                                    busy = true
+                                                    runCatching {
+                                                        client.setHideProfile("maximum")
+                                                        client.deny(a.pkg, true)
+                                                    }.onSuccess {
+                                                        onMessage(UiMessage("${a.label}: max hiding"))
+                                                        reload()
+                                                    }.onFailure { onMessage(UiMessage(it.message ?: "failed", true)) }
+                                                    busy = false
+                                                }
+                                            },
+                                        ) { Text("Protect") }
                                     }
                                 }
                             }
