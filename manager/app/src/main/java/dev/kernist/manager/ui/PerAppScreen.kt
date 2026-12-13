@@ -1,5 +1,6 @@
 package dev.kernist.manager.ui
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -7,10 +8,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -24,6 +27,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import dev.kernist.manager.KernistClient
@@ -50,8 +55,10 @@ fun PerAppScreen(
     modifier: Modifier = Modifier,
 ) {
     var apps by remember { mutableStateOf<List<AppRow>?>(null) }
+    var icons by remember { mutableStateOf<Map<String, ImageBitmap>>(emptyMap()) }
     var filter by remember { mutableStateOf("") }
     var onlyTouched by remember { mutableStateOf(false) }
+    var gamesOnly by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -72,21 +79,48 @@ fun PerAppScreen(
                         .toMap()
                 }.getOrDefault(emptyMap())
             }
+            // Icons are the one thing that makes a 200-row list usable: a
+            // gamer recognises the game by its tile, not by "com.supercell...".
+            // Loaded once per reload, and a failed icon is simply absent.
+            icons = withContext(Dispatchers.IO) {
+                labelOf.keys.mapNotNull { pkg ->
+                    runCatching {
+                        val d = context.packageManager.getApplicationIcon(pkg)
+                        val bmp = if (d is android.graphics.drawable.BitmapDrawable) d.bitmap
+                        else {
+                            val b = android.graphics.Bitmap.createBitmap(
+                                d.intrinsicWidth.coerceAtLeast(1),
+                                d.intrinsicHeight.coerceAtLeast(1),
+                                android.graphics.Bitmap.Config.ARGB_8888,
+                            )
+                            val c = android.graphics.Canvas(b)
+                            d.setBounds(0, 0, c.width, c.height)
+                            d.draw(c)
+                            b
+                        }
+                        pkg to bmp.asImageBitmap()
+                    }.getOrNull()
+                }.toMap()
+            }
             val packages = (grants.keys + denied + labelOf.keys).sorted()
             apps = packages.map { pkg ->
-                val uid = withContext(Dispatchers.IO) {
-                    runCatching { context.packageManager.getPackageUid(pkg, 0) }.getOrNull()
+                val info = withContext(Dispatchers.IO) {
+                    runCatching { context.packageManager.getApplicationInfo(pkg, 0) }.getOrNull()
                 }
                 AppRow(
                     pkg = pkg,
                     label = labelOf[pkg] ?: pkg,
-                    uid = uid,
+                    uid = info?.uid,
                     granted = pkg in grants,
                     denied = pkg in denied,
                     profile = plan.profile,
                     vectors = plan.vectors,
                     enforcing = plan.enforcing,
                     installed = pkg in labelOf,
+                    // The system's own category is the honest source: a game
+                    // declares android:appCategory="game", so this is a fact
+                    // about the APK rather than a guess from its package name.
+                    game = info?.category == android.content.pm.ApplicationInfo.CATEGORY_GAME,
                 )
             }
         }.onFailure { onMessage(UiMessage(it.message ?: "failed", true)) }
@@ -113,6 +147,11 @@ fun PerAppScreen(
                     onClick = { onlyTouched = !onlyTouched },
                     label = { Text("Only root/hidden") },
                 )
+                FilterChip(
+                    selected = gamesOnly,
+                    onClick = { gamesOnly = !gamesOnly },
+                    label = { Text("Games") },
+                )
                 Text(
                     "hiding: ${apps?.firstOrNull()?.profile ?: "?"}",
                     style = MaterialTheme.typography.labelSmall,
@@ -129,11 +168,15 @@ fun PerAppScreen(
                 val shown = list
                     .filter { filter.isBlank() || it.label.contains(filter, true) || it.pkg.contains(filter, true) }
                     .filter { !onlyTouched || it.granted || it.denied }
+                    .filter { !gamesOnly || it.game }
                 if (shown.isEmpty()) {
                     EmptyState(
                         "No matching apps",
-                        if (onlyTouched) "Nothing has root or a denylist entry yet."
-                        else "Type a different name.",
+                        when {
+                            gamesOnly -> "No installed app declares the game category."
+                            onlyTouched -> "Nothing has root or a denylist entry yet."
+                            else -> "Type a different name."
+                        },
                         OmniIcons.Apps, Modifier.weight(1f),
                     )
                 } else {
@@ -150,14 +193,43 @@ fun PerAppScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Column(Modifier.weight(1f)) {
-                                            Text(a.label, style = MaterialTheme.typography.titleSmall)
-                                            Text(
-                                                a.pkg,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            val icon = icons[a.pkg]
+                                            if (icon != null) {
+                                                Image(
+                                                    icon,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(28.dp),
+                                                )
+                                            } else {
+                                                Icon(
+                                                    OmniIcons.Apps,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(28.dp),
+                                                )
+                                            }
+                                            Column {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Text(a.label, style = MaterialTheme.typography.titleSmall)
+                                                    if (a.game) {
+                                                        Text(
+                                                            "  game",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.secondary,
+                                                        )
+                                                    }
+                                                }
+                                                Text(
+                                                    a.pkg,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
                                         }
                                         Text(
                                             a.verdict(),
@@ -250,6 +322,7 @@ private data class AppRow(
     val vectors: List<String>,
     val enforcing: Boolean,
     val installed: Boolean,
+    val game: Boolean = false,
 ) {
     /**
      * What this app should expect, in one sentence.
