@@ -45,6 +45,7 @@ import dev.kernist.manager.ui.IdentityScreen
 import dev.kernist.manager.ui.SuperkeyScreen
 import dev.kernist.manager.ui.ModulesScreen
 import dev.kernist.manager.ui.OmniIcons
+import dev.kernist.manager.ui.PerAppScreen
 import dev.kernist.manager.ui.KernistTheme
 import dev.kernist.manager.ui.SettingsScreen
 import dev.kernist.manager.ui.StatusScreen
@@ -77,6 +78,7 @@ enum class Destination(
     Modules("Modules", "Installed modules", OmniIcons.Modules, true),
     Store("Store", "Browse and update modules", OmniIcons.Store, true),
     Apps("Apps", "Root grants and app profiles", OmniIcons.Apps, true),
+    PerApp("Per-app", "Root, hiding and verdict for each app", OmniIcons.Apps, false),
     Boot("Boot image", "Inspect, patch and verify boot.img", OmniIcons.Build, false),
     Hiding("Hiding", "Denylist and what an app can see", OmniIcons.Hide, false),
     Identity("Identity", "What this device leaks, and what it claims", OmniIcons.Fingerprint, false),
@@ -169,6 +171,7 @@ fun KernistApp(client: KernistClient) {
                         Destination.Modules -> ModulesScreen(client, ::notify)
                         Destination.Store -> StoreScreen(client, ::notify)
                         Destination.Apps -> AppsScreen(client, ::notify)
+                        Destination.PerApp -> PerAppScreen(client, ::notify)
                         Destination.Boot -> BootImageScreen(client, ::notify)
                         Destination.Hiding -> HidingScreen(client, ::notify)
                         Destination.Identity -> IdentityScreen(client, ::notify)
