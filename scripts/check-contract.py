@@ -309,6 +309,39 @@ def main():
     if "shared_module_store" not in d:
         problems.append("daemons: missing shared_module_store (the ecosystem merge)")
 
+    # ---- addLayer()         the layer id the UI sends must be accepted
+    # The Status screen speaks in layer ids (grants/kernel/mount) while
+    # `backend set` records probe keys (app_profile/kernelpatch/userspace).
+    # KernistClient.LAYER_PROBE is the translation; this proves each mapped key
+    # is one the daemon actually accepts, so "add" can never be a dead button
+    # that fails with "unknown layer".
+    for probe in ("app_profile", "kernelpatch", "userspace"):
+        p = subprocess.run(
+            [sys.executable, DAEMON, "--root", state, "backend", "set", probe],
+            capture_output=True,
+            text=True,
+        )
+        checked += 1
+        if p.returncode != 0:
+            problems.append(
+                "backend set %s rejected: %s" % (probe, p.stderr.strip()[:120])
+            )
+        elif p.stdout.strip() not in ("merged", "partial", "single", "none"):
+            problems.append(
+                "backend set %s returned %r, not a composition mode"
+                % (probe, p.stdout.strip())
+            )
+    # ... and a name that is not in the mapping must still be refused, so the
+    # check above cannot pass by the daemon accepting anything.
+    p = subprocess.run(
+        [sys.executable, DAEMON, "--root", state, "backend", "set", "grants"],
+        capture_output=True,
+        text=True,
+    )
+    checked += 1
+    if p.returncode == 0:
+        problems.append("backend set accepted the bare layer id 'grants'")
+
     # ---- start --dry-run    must never claim it started something
     p = subprocess.run(
         [sys.executable, DAEMON, "--root", state, "start", "all", "--dry-run"],

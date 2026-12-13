@@ -62,6 +62,20 @@ class KernistClient(
         }
     }
 
+    /**
+     * Layer -> the probe key `backend set` records, mirroring `BACKENDS` in
+     * `userspace/kernistd/kernistd.py` and `backends.py` (ADR-008).
+     *
+     * The layer is the user-facing name; the probe key is the historical one the
+     * daemon and the in-app engine still store in `layers.json`. Keeping the
+     * mapping here means neither caller has to know the legacy vocabulary.
+     */
+    val LAYER_PROBE: Map<Layer, String> = mapOf(
+        Layer.Grants to "app_profile",
+        Layer.Kernel to "kernelpatch",
+        Layer.Mount to "userspace",
+    )
+
     enum class Provider(val id: String, val label: String) {
         Ksu("ksu", "KernelSU"),
         Apatch("apatch", "APatch"),
@@ -328,9 +342,20 @@ class KernistClient(
         )
     }
 
-    /** Record that a layer's provider is present; `null` re-probes everything. */
+    /**
+     * Record that a layer's provider is present; `null` re-probes everything.
+     *
+     * The screen speaks in layer ids (`grants`/`kernel`/`mount`), but
+     * `backend set` records *probe* keys (`app_profile`/`kernelpatch`/
+     * `userspace`) -- the same names `backends.py` composes from. Passing the
+     * layer id straight through made every "add" fail with "unknown layer".
+     */
     suspend fun addLayer(id: String?) {
-        exec("backend", "set", id ?: "merged")
+        val probe = id?.let { l ->
+            Layer.of(l)?.let { LAYER_PROBE[it] }
+                ?: throw IllegalArgumentException("unknown layer '$l'")
+        }
+        exec("backend", "set", probe ?: "merged")
     }
 
     /** True when this client is serving from the in-app engine, not the daemon. */

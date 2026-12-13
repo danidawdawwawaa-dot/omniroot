@@ -20,6 +20,7 @@ import re
 import sys
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "manager")
+REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 SRC = os.path.join(ROOT, "app", "src", "main", "java")
 
 
@@ -207,6 +208,7 @@ def main():
 
     # MainActivity destinations must all be handled in the when-block
     main_act = [f for f in files if f.endswith("MainActivity.kt")]
+
     if main_act:
         src = open(main_act[0], encoding="utf-8").read()
         enum_block = re.search(r"enum class Destination\(.*?\n\}\n", src, re.S)
@@ -299,6 +301,57 @@ def main():
                     "code uses android.permission.%s but the manifest does not "
                     "declare it" % u
                 )
+
+    # KernistClient.LAYER_PROBE must map each layer to the exact probe key the
+    # daemon's BACKENDS accepts. The Kotlin table and the Python tuple are two
+    # languages holding one contract; drift here makes the Status screen's
+    # "add" button fail silently, so it is checked, not assumed.
+    # NOTE: ROOT here is <repo>/manager (see the top of this file), so sibling
+    # project directories go through REPO, not ROOT.
+    kt_path = os.path.join(SRC, "dev", "kernist", "manager", "KernistClient.kt")
+    backends_path = os.path.join(REPO, "userspace", "kernistd", "kernistd.py")
+    if kt_path and os.path.exists(backends_path):
+        kt_src = open(kt_path, encoding="utf-8").read()
+        py_src = open(backends_path, encoding="utf-8").read()
+        table = re.search(
+            r"val LAYER_PROBE: Map<Layer, String> = mapOf\((.*?)\)\s*\n",
+            kt_src,
+            re.S,
+        )
+        backends = re.search(r"BACKENDS = \(\s*([^)]*?)\s*\)", py_src, re.S)
+        if not table:
+            problems.append("KernistClient.kt: LAYER_PROBE table not found")
+        elif not backends:
+            problems.append("kernistd.py: BACKENDS tuple not found")
+        else:
+            pairs = re.findall(r"Layer\.(\w+)\s+to\s+\"([a-z_]+)\"", table.group(1))
+            expected = re.findall(r"\"([a-z_]+)\"", backends.group(1))
+            mapped = [p[1] for p in pairs]
+            expected_set = set(expected)
+            # each probe key the daemon accepts must be mapped by exactly one layer
+            for name in expected:
+                if mapped.count(name) != 1:
+                    problems.append(
+                        "LAYER_PROBE must map each backend probe exactly once "
+                        "(missing or duplicated '%s')" % name
+                    )
+            # no mapping may point at a key the daemon does not accept
+            for layer, probe in pairs:
+                if probe not in expected_set:
+                    problems.append(
+                        "LAYER_PROBE maps Layer.%s to '%s', not in daemon BACKENDS %s"
+                        % (layer, probe, expected)
+                    )
+            # every layer id the UI can send must have a mapping, and the
+            # mapping must cover exactly the enum entries the screen can pass.
+            by_layer = dict(pairs)
+            for lid, enum_name in (
+                ("grants", "Grants"),
+                ("kernel", "Kernel"),
+                ("mount", "Mount"),
+            ):
+                if enum_name not in by_layer:
+                    problems.append("LAYER_PROBE: no mapping for layer '%s'" % lid)
 
     print("checked %d Kotlin files" % len(files))
     for w in warnings:
