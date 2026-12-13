@@ -247,8 +247,11 @@ fun HidingScreen(
     var vectors by remember { mutableStateOf<List<Pair<String, Boolean>>>(emptyList()) }
     var denied by remember { mutableStateOf<List<String>>(emptyList()) }
     var newPkg by remember { mutableStateOf("") }
+    var filter by remember { mutableStateOf("") }
+    var apps by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
 
     suspend fun reload() {
         runCatching {
@@ -258,7 +261,24 @@ fun HidingScreen(
         }.onFailure { onMessage(UiMessage(it.message ?: "hiding unavailable", true)) }
     }
 
-    LaunchedEffect(Unit) { reload() }
+    LaunchedEffect(Unit) {
+        reload()
+        // The package list is a UI concern, so it is read here rather than from
+        // the daemon: the app already holds QUERY_ALL_PACKAGES, and the daemon
+        // should not need a PackageManager to know what is installed.
+        apps = withContext(Dispatchers.IO) {
+            val pm = context.packageManager
+            runCatching {
+                pm.getInstalledPackages(0)
+                    .mapNotNull { pi ->
+                        val ai = pi.applicationInfo ?: return@mapNotNull null
+                        if (pi.packageName == context.packageName) return@mapNotNull null
+                        pm.getApplicationLabel(ai).toString() to pi.packageName
+                    }
+                    .sortedBy { (label, _) -> label.lowercase() }
+            }.getOrDefault(emptyList())
+        }
+    }
 
     Column(
         modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -361,6 +381,59 @@ fun HidingScreen(
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 SectionHeader("Denylist (${denied.size})")
+                Text(
+                    "Denied apps see a clean device. Pick from what is installed, " +
+                        "or type a package the app cannot see.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = filter,
+                    onValueChange = { filter = it },
+                    label = { Text("Find an app") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                val pickable = apps
+                    .filter { (_, pkg) -> pkg !in denied }
+                    .filter {
+                        filter.isBlank() ||
+                            it.first.contains(filter, true) ||
+                            it.second.contains(filter, true)
+                    }
+                if (pickable.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        for ((label, pkg) in pickable.take(if (filter.isBlank()) 5 else 25)) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(label, style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        pkg,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        scope.launch {
+                                            busy = true
+                                            runCatching { client.deny(pkg, true) }
+                                                .onSuccess { reload() }
+                                                .onFailure { onMessage(UiMessage(it.message ?: "failed", true)) }
+                                            busy = false
+                                        }
+                                    },
+                                    enabled = !busy,
+                                ) { Text("Deny") }
+                            }
+                        }
+                    }
+                }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
