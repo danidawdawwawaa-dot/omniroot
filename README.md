@@ -19,7 +19,7 @@ passed 136, failed 0
 ## Get the app
 
 ```bash
-./scripts/build-apk.sh          # -> dist/kernist-manager-debug.apk (8.9 MB)
+./scripts/build-apk.sh          # -> dist/kernist-manager-debug.apk (9.0 MB)
 ```
 
 No Android SDK, no Gradle and no device needed — the script downloads a JRE-sized
@@ -90,8 +90,10 @@ the three upstreams, adaptive vector launcher icon (no binary assets).
 | **Modules** | Installed modules with enable/disable, mount points, script counts |
 | **Store** | Browse module repositories, search, install, per-module update, update-all |
 | **Apps** | Root grants with uid, SELinux context, capabilities, revoke |
+| **Per-app** | Every app in one row: root, hidden, a computed verdict (`protected` only when hiding is actually enforceable), and one-tap **Protect** (maximum profile + deny) |
 | **Boot image** | Import a `boot.img`, inspect header v0–v4, see the plan, patch to a new file, verify. Never overwrites the input |
-| **Hiding** | One checklist over 6 vectors, 4 profiles, denylist add/allow, and an honest "not enforcing" when there are no targets |
+| **Hiding** | One checklist over 6 vectors, 4 profiles, denylist add/allow (picked from installed apps), and an honest "not enforcing" when there are no targets |
+| **Identity** | What this device leaks: an 8-vector audit with unmeasured vectors reported as such, and personas that are recorded intent (never claimed as enforced) |
 | **Superkey** | Sign a body, verify it, watch a changed body get rejected, rotate the per-boot key |
 | **Activity** | Audit trail of every state change, filterable, newest first |
 | **Settings** | Enable/disable individual layers, manage repositories, migrate from Magisk/KernelSU/APatch |
