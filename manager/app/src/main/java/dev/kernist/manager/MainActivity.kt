@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -106,35 +108,40 @@ fun KernistApp(client: KernistClient) {
         drawerState = drawer,
         drawerContent = {
             ModalDrawerSheet {
-                Column(Modifier.padding(20.dp)) {
-                    Text(
-                        "kernist",
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.headlineSmall,
-                    )
-                    Text(
-                        "Magisk · KernelSU · APatch, merged",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Destination.entries.forEach { d ->
-                    NavigationDrawerItem(
-                        label = { Text(d.label) },
-                        icon = { Icon(d.icon, contentDescription = null, Modifier.size(20.dp)) },
-                        selected = current == d,
-                        onClick = {
-                            current = d
-                            scope.launch { drawer.close() }
-                        },
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                    )
-                    Text(
-                        d.hint,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 56.dp, bottom = 4.dp),
-                    )
+                // The sheet is not scrollable by itself, so on a short screen
+                // (or in landscape) every destination below the fold -- Settings
+                // included -- could not be reached at all.
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Column(Modifier.padding(20.dp)) {
+                        Text(
+                            "kernist",
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.headlineSmall,
+                        )
+                        Text(
+                            "Magisk · KernelSU · APatch, merged",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Destination.entries.forEach { d ->
+                        NavigationDrawerItem(
+                            label = { Text(d.label) },
+                            icon = { Icon(d.icon, contentDescription = null, Modifier.size(20.dp)) },
+                            selected = current == d,
+                            onClick = {
+                                current = d
+                                scope.launch { drawer.close() }
+                            },
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                        )
+                        Text(
+                            d.hint,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 56.dp, bottom = 4.dp),
+                        )
+                    }
                 }
             }
         },
