@@ -250,15 +250,16 @@ fun SettingsScreen(
                 ) { Text(if (running) "Running…" else "Run self-test") }
                 report?.let { text ->
                     val pass = text.lineSequence().lastOrNull { it.isNotBlank() }?.contains("PASS") == true
+                    // No inner scroll: this Column already scrolls, and a second
+                    // vertical scrollable in the same direction fights it (the
+                    // nested one measures against an unbounded height).
                     Text(
                         text,
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
                         color = if (pass) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.error,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .verticalScroll(rememberScrollState()),
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }

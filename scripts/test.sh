@@ -686,6 +686,58 @@ eq("su paths", kt_su, set(engines.SU_PATHS))
 m = re.search(r'const val DEFAULT_IDENTITY = "([^"]+)"', src)
 eq("default identity", {m.group(1) if m else "?"}, {engines.DEFAULT_IDENTITY})
 
+# 6b. hiding: the same vectors, profiles and default on both sides. This is the
+#     table the Hiding screen prints as a checklist, so a vector that exists on
+#     only one side is a claim the app shows and the daemon does not honour (or
+#     the reverse) -- the same "clean" lie, just in the other table.
+def hiding_mismatches(text):
+    out = []
+    def blk(name):
+        b = re.search(r"val %s\s*:.*?= linkedMapOf\((.*?)\n    \)" % name, text, re.S)
+        return b.group(1) if b else ""
+    def eqv(label, got, want):
+        if got != want:
+            out.append("%s: kotlin=%s python=%s" % (label, sorted(got), sorted(want)))
+    hb, pb = blk("HIDE_VECTORS"), blk("HIDE_PROFILES")
+    eqv("hide vectors", set(re.findall(r'^\s*"([A-Za-z0-9_.]+)"\s+to', hb, re.M)),
+        set(engines.HIDE_VECTORS))
+    eqv("hide vector text",
+        set(re.findall(r'^\s*"[A-Za-z0-9_.]+"\s+to\s+"([^"]+)"', hb, re.M)),
+        set(engines.HIDE_VECTORS.values()))
+    # "all vectors" is written as HIDE_VECTORS.keys.toList(), which cannot drift.
+    kt_prof = dict(re.findall(
+        r'"([a-z]+)"\s+to\s+(listOf\([^)]*\)|emptyList\(\)|HIDE_VECTORS\.keys\.toList\(\))',
+        pb,
+    ))
+    eqv("hide profiles", set(kt_prof), set(engines.HIDE_PROFILES))
+    for name, spec in engines.HIDE_PROFILES.items():
+        body = kt_prof.get(name)
+        if body is None:
+            continue
+        got = (set(engines.HIDE_VECTORS) if "HIDE_VECTORS.keys.toList()" in body
+               else set(re.findall(r'"([a-z_]+)"', body)))
+        eqv("hide profile %s coverage" % name, got, set(spec))
+    m = re.search(r'const val DEFAULT_HIDE_PROFILE = "([^"]+)"', text)
+    eqv("default hide profile", {m.group(1) if m else "?"}, {engines.DEFAULT_HIDE_PROFILE})
+    return out
+
+hiding_fail = hiding_mismatches(src)
+# Negative test: the comparison must notice a dropped vector and a shrunken
+# profile, or it is a check that can only ever pass.
+def drop_vector(text):
+    b = re.search(r'(val HIDE_VECTORS\s*:.*?= linkedMapOf\()(.*?)(\n    \))', text, re.S)
+    if not b:
+        return text
+    body = re.sub(r'\n\s*"props" to "[^"]*",', "", b.group(2), count=1)
+    return text[:b.start(2)] + body + text[b.end(2):]
+
+if not hiding_mismatches(drop_vector(src)):
+    hiding_fail.append("harness did not notice a removed HIDE_VECTORS entry")
+shrunk = src.replace('"denylist" to listOf("mounts", "maps", "procs")',
+                     '"denylist" to listOf("mounts", "maps")')
+if shrunk == src or not hiding_mismatches(shrunk):
+    hiding_fail.append("harness did not notice a shrunken denylist profile")
+
 # 7. Behavioural: the same observations must produce the same verdict from both
 #    engines. Structural equality is necessary but not sufficient -- the
 #    decision table itself is what the user reads.
@@ -706,7 +758,7 @@ cases = {
     "unknown_selinux": {"selinux": "unknown"},
 }
 print(json.dumps({
-    "structural_fail": fail,
+    "structural_fail": fail + hiding_fail,
     "cases": {k: {
         "exposed": py_verdict(v)["exposed"],
         "unmeasured": py_verdict(v)["unmeasured"],
@@ -721,6 +773,8 @@ if [ $? -ne 0 ]; then
 fi
 check "kotlin and python agree on every identity vector and persona" \
   "python3 -c 'import json,sys;d=json.load(open(\"$TMP/identity.json\"));sys.exit(0 if not d[\"structural_fail\"] else 1)'"
+check "kotlin and python agree on every hiding vector, profile and default" \
+  "python3 -c 'import json,sys;d=json.load(open(\"$TMP/identity.json\"));f=[x for x in d[\"structural_fail\"] if x.split(\":\")[0].startswith(\"hide\") or x.startswith(\"harness\")];print(f or \"\");sys.exit(0 if not f else 1)'"
 check "clean device: kotlin would report the same verdict as python" \
   "python3 -c 'import json,sys;c=json.load(open(\"$TMP/identity.json\"))[\"cases\"][\"clean\"];sys.exit(0 if c[\"count\"]==0 and c[\"unmeasured\"]==[\"syscalls\",\"selinux\"] else 1)'"
 check "rooted device: all seven measurable vectors expose it" \
