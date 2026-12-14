@@ -60,6 +60,7 @@ fun PerAppScreen(
     var onlyTouched by remember { mutableStateOf(false) }
     var gamesOnly by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    var bulkProgress by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
 
@@ -157,6 +158,62 @@ fun PerAppScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+            // Compact status line: protected / games / total. Tells a gamer
+            // at a glance whether their session is ready.
+            val gamesTotal = apps?.count { it.game } ?: 0
+            val gamesProtected = apps?.count { it.game && it.isProtected() } ?: 0
+            val allProtected = apps?.count { it.isProtected() } ?: 0
+            if (gamesTotal > 0) {
+                Text(
+                    "protected: $allProtected total · $gamesProtected / $gamesTotal games",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+            // One action for every game that is not protected yet. A gamer
+            // with 30 installed games should not have to tap Protect 30 times,
+            // and the profile is set once, not per app.
+            val unprotectedGames = apps?.count { it.game && !it.isProtected() } ?: 0
+            if (unprotectedGames > 0) {
+                TextButton(
+                    enabled = !busy,
+                    modifier = Modifier.padding(top = 2.dp),
+                    onClick = {
+                        scope.launch {
+                            busy = true
+                            var done = 0
+                            var failed = 0
+                            runCatching {
+                                client.setHideProfile("maximum")
+                                val targets = apps.orEmpty()
+                                    .filter { it.game && !it.isProtected() }
+                                for (g in targets) {
+                                    bulkProgress = "${g.label} ($done/${targets.size})"
+                                    runCatching { client.deny(g.pkg, true) }
+                                        .onSuccess { done++ }
+                                        .onFailure { failed++ }
+                                }
+                            }.onFailure { onMessage(UiMessage(it.message ?: "failed", true)) }
+                            bulkProgress = null
+                            busy = false
+                            onMessage(
+                                UiMessage(
+                                    if (failed == 0) "Protected $done games"
+                                    else "Protected $done games, $failed failed",
+                                    failed > 0,
+                                ),
+                            )
+                            reload()
+                        }
+                    },
+                ) {
+                    Text(
+                        bulkProgress ?: "Protect all $unprotectedGames games",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
             }
         }
 
