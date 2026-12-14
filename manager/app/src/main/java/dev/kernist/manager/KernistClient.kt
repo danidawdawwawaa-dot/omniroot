@@ -728,6 +728,15 @@ class KernistClient(
         val note: String,
     )
 
+    /**
+     * Run the daemon's end-to-end self-test and return its raw report.
+     *
+     * The daemon prints one line per check plus a final `selftest: PASS|FAIL`,
+     * so the caller shows the text as-is: parsing it into a boolean would throw
+     * away which check failed, which is the only useful part.
+     */
+    suspend fun selftest(): String = exec("selftest")
+
     suspend fun ecosystem(): Ecosystem {
         val o = JSONObject(execJson("ecosystem"))
         val compat = o.optJSONObject("compat") ?: JSONObject()

@@ -976,6 +976,12 @@ class LocalState(private val root: File) {
                 else -> throw IllegalArgumentException("hide $action")
             }
             "ecosystem" -> ecosystemJson()
+            // The self-test creates its own throwaway state dir and drives the
+            // real daemon against it. The built-in engine has no such harness,
+            // and printing a canned list of "ok" lines would be the worst kind
+            // of lie: say plainly that it needs the daemon instead.
+            "selftest" ->
+                "selftest: SKIP (the built-in engine does not run the daemon self-test)"
             "identity" -> when (action) {
                 "audit" -> identityProbeJson().toString(2)
                 "profiles" -> identityProfilesJson()

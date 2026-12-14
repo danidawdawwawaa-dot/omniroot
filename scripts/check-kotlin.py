@@ -353,6 +353,39 @@ def main():
                 if enum_name not in by_layer:
                     problems.append("LAYER_PROBE: no mapping for layer '%s'" % lid)
 
+    # Activity filters must cover every event kind the daemon emits, or the
+    # audit trail has entries you can never filter to. Both sides are read from
+    # source: the daemon's `event("kind"` calls and the app's FILTERS list.
+    daemon_py = os.path.join(REPO, "userspace", "kernistd", "kernistd.py")
+    activity_kt = os.path.join(
+        SRC, "dev", "kernist", "manager", "ui", "ActivityScreen.kt"
+    )
+    if os.path.exists(daemon_py) and os.path.exists(activity_kt):
+        emitted = set(
+            re.findall(
+                r'(?:self\.)?event\(\s*\n?\s*"([a-z_]+)"',
+                open(daemon_py, encoding="utf-8").read(),
+            )
+        )
+        # `enable if enabled else disable` is a conditional kind, so both names
+        # are emitted by one call site.
+        src = open(daemon_py, encoding="utf-8").read()
+        if re.search(r'event\("enable" if enabled else "disable"', src):
+            emitted |= {"enable", "disable"}
+        act = open(activity_kt, encoding="utf-8").read()
+        m = re.search(r"private val FILTERS = listOf\((.*?)\n\)", act, re.S)
+        filters = set(re.findall(r'"([a-z_]+)" to', m.group(1))) if m else set()
+        for kind in sorted(emitted - filters):
+            problems.append(
+                "ActivityScreen FILTERS is missing event kind '%s' that the "
+                "daemon emits" % kind
+            )
+        for kind in sorted(filters - emitted):
+            problems.append(
+                "ActivityScreen FILTERS offers '%s' but the daemon never emits it"
+                % kind
+            )
+
     print("checked %d Kotlin files" % len(files))
     for w in warnings:
         print("  warn  %s" % w)

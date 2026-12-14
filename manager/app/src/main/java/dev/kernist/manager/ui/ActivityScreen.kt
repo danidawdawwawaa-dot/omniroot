@@ -143,6 +143,12 @@ private val FILTERS = listOf(
     null to "All",
     "install" to "Installs",
     "grant" to "Grants",
+    "revoke" to "Revokes",
+    "remove" to "Removed",
+    "enable" to "Enabled",
+    "disable" to "Disabled",
+    "backends" to "Backends",
+    "migrate" to "Migration",
     "bootloop_quarantine" to "Quarantine",
 )
 

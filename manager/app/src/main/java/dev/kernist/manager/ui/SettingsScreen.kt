@@ -25,6 +25,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import dev.kernist.manager.KernistClient
 import dev.kernist.manager.KernistClient.Repo
@@ -219,6 +220,47 @@ fun SettingsScreen(
                     },
                     enabled = migrateFrom.isNotBlank(),
                 ) { Text("Import") }
+            }
+        }
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader("Diagnostics")
+                Text(
+                    "Runs the daemon's end-to-end self-test against a throwaway " +
+                        "state directory: grants, modules, mount plans, repo " +
+                        "updates, quarantine. Nothing here touches your real state.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                var report by remember { mutableStateOf<String?>(null) }
+                var running by remember { mutableStateOf(false) }
+                Button(
+                    onClick = {
+                        scope.launch {
+                            running = true
+                            report = null
+                            runCatching { client.selftest() }
+                                .onSuccess { report = it }
+                                .onFailure { report = "selftest failed to run: ${it.message}" }
+                            running = false
+                        }
+                    },
+                    enabled = !running,
+                ) { Text(if (running) "Running…" else "Run self-test") }
+                report?.let { text ->
+                    val pass = text.lineSequence().lastOrNull { it.isNotBlank() }?.contains("PASS") == true
+                    Text(
+                        text,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (pass) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.error,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                    )
+                }
             }
         }
 
