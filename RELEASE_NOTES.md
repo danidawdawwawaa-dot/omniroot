@@ -15,12 +15,24 @@ Debug-signed manager APK, built by `scripts/build-apk.sh` with no Android SDK
 - **Hiding** - one checklist over six vectors with four profiles, instead of
   three overlapping deny-lists. A profile with no targets is reported as *not
   enforcement*, because that is what it is.
+- **Per-app** - one row per installed app with its icon, root, hidden and a
+  computed verdict, a Games filter, a protected/games/total status line, a
+  one-tap Protect and Protect-all-games that set the strongest profile and deny
+  the app in one action. A partial hide names the vectors it still leaks instead
+  of saying "partial".
+- **Diagnostics** - run the daemon's end-to-end self-test from Settings; the raw
+  per-check report is shown, and the built-in engine says SKIP rather than
+  printing a canned pass.
+- **Activity** - the audit trail filters cover every event kind the daemon emits,
+  enforced by a check so a new kind cannot ship unfilterable.
 - **Modules** - install a module zip through the system file picker, enable or
   disable it, and uninstall it. `module.prop` is read and validated as the other
   managers read it, and an archive that escapes its staging directory is refused.
 - **Apps** - grant root to a package by name. The uid is resolved from
   PackageManager rather than typed, because a grant to a uid the package does not
   run as would be a silent no-op.
+- **Navigation** - the drawer scrolls, so every screen (Settings included) is
+  reachable on short screens and in landscape.
 
 **What needs the `kernistd` daemon** (not in this APK): actually enforcing hiding,
 mounting modules, and loading kernel payloads. Without it every screen says
