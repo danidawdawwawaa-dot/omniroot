@@ -116,6 +116,7 @@ fun PerAppScreen(
                     denied = pkg in denied,
                     profile = plan.profile,
                     vectors = plan.vectors,
+                    uncovered = plan.uncovered,
                     enforcing = plan.enforcing,
                     installed = pkg in labelOf,
                     // The system's own category is the honest source: a game
@@ -377,6 +378,7 @@ private data class AppRow(
     val denied: Boolean,
     val profile: String,
     val vectors: List<String>,
+    val uncovered: List<String>,
     val enforcing: Boolean,
     val installed: Boolean,
     val game: Boolean = false,
@@ -392,7 +394,7 @@ private data class AppRow(
         denied && enforcing && "mounts" in vectors && "maps" in vectors &&
             "procs" in vectors -> "protected"
         denied && !enforcing -> "hidden, profile not enforcing"
-        denied -> "hidden, partial vectors"
+        denied -> "hidden, still leaks " + uncovered.joinToString(", ")
         granted -> "root, visible"
         else -> "plain app"
     }
