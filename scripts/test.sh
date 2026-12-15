@@ -1104,6 +1104,46 @@ check "gitignore excludes python bytecode" \
 check "gitignore excludes keystores" "rg -q 'keystore' '$ROOT/.gitignore'"
 check "no apk committed to git" "! git -C '$ROOT' ls-files | rg -q '\\.apk$'"
 check "no keystore committed to git" "! git -C '$ROOT' ls-files | rg -q '\\.(keystore|jks)\$'"
+
+echo "== flashable module zip =="
+# The zip installs the manager APK and the userspace daemon from recovery
+# (update-binary) or from the root managers (module.prop + customize.sh). The
+# structure is the contract: a file missing here is a zip that fails on someone
+# else's recovery, so every required entry is checked, and the installer is
+# actually executed against a fake /data tree -- with the real python daemon
+# answering, not a stub.
+MZ="$TMP/modulezip"
+mkdir -p "$MZ/extracted" "$MZ/data/adb"
+bash "$ROOT/scripts/build-module-zip.sh" >/dev/null 2>&1 || true
+MZZIP=$(ls "$ROOT"/dist/kernist-module-v*.zip 2>/dev/null | head -1)
+check "module zip builds" "[ -n '$MZZIP' ] && [ -f '$MZZIP' ]"
+if [ -f "$MZZIP" ]; then
+  check "zip has module.prop"       "unzip -l '$MZZIP' | rg -q 'module.prop'"
+  check "zip has customize.sh"      "unzip -l '$MZZIP' | rg -q 'customize.sh'"
+  check "zip has update-binary"    "unzip -l '$MZZIP' | rg -q 'update-binary'"
+  check "zip ships the manager APK" "unzip -l '$MZZIP' | rg -q 'system/priv-app/kernist/kernist-manager.apk'"
+  check "zip ships kernistd"       "unzip -l '$MZZIP' | rg -q 'kernistd/kernistd'"
+  check "zip ships the engines"    "unzip -l '$MZZIP' | rg -q 'kernistd/engines.py'"
+  check "module.prop version matches gradle" \
+    "v=\$(sed -n 's/.*versionName *= *\"\([^\"]*\)\".*/\1/p' '$ROOT/manager/app/build.gradle.kts' | head -1); \
+     unzip -p '$MZZIP' module.prop | rg -q \"^version=v\$v\$\""
+  # Run the installer the way TWRP does: extracted beside itself, zip path in
+  # $3, /data redirected to a scratch tree. The daemon it installs must answer
+  # -- a zip whose installer runs but installs a dead daemon is worse than one
+  # that refuses.
+  (cd "$MZ/extracted" && unzip -q "$MZZIP" \
+    && sed "s|/data/adb|$MZ/data/adb|g; s|\[ -d /data \]|[ -d $MZ/data ]|" \
+        META-INF/com/google/android/update-binary > ub.sh \
+    && mkdir -p "$MZ/data/adb" && sh ub.sh 3 3 "$MZZIP" >/dev/null 2>&1)
+  check "recovery installer runs clean" "[ -x '$MZ/data/adb/kernist/kernistd' ]"
+  # `backend get` prints whichever backend wins (or a mode like `single` when
+  # one layer dominates), so the assertion is that it prints one of those --
+  # not a specific one, which would depend on what this box has installed.
+  check "installed daemon runs" \
+    "python3 '$MZ/data/adb/kernist/kernistd' --root '$MZ/data/adb/kernist' backend get | rg -qx 'app_profile|kernelpatch|userspace|merged|partial|single'"
+  check "installed daemon passes its own self-test" \
+    "python3 '$MZ/data/adb/kernist/kernistd' --root '$MZ/data/adb/kernist' selftest | rg -q 'selftest: PASS'"
+fi
 # Matches real GitHub/100milionseek key shapes but not this line itself: the
 # pattern is assembled from parts so the literal never appears contiguously.
 # Length minimums matter: docs legitimately contain placeholders like `ghp_xxx`

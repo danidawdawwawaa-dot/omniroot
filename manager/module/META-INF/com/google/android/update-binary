@@ -1,0 +1,73 @@
+#!/sbin/sh
+#
+# kernist module installer
+#
+# Two ways this zip gets used, and they run different code:
+#
+#   TWRP / OrangeFox / other recoveries  -> this script (update-binary)
+#   Magisk / KernelSU / APatch manager   -> the app's module installer reads
+#                                          module.prop and this tree; it never
+#                                          runs this script
+#
+# Recovery path installs:
+#   /data/adb/kernist/            kernistd + python engines
+#   /data/adb/modules/kernist/    this module (manager APK lives here too)
+#
+# It does NOT install a kernel backend or patch a boot image. After this zip
+# the manager app opens and can talk to kernistd, but apps still see root until
+# a patched boot image is flashed. That is stated on screen, not silently done.
+
+umask 022
+# TWRP passes (api version, api, package zip); $3 is the zip itself and the
+# contents are already extracted beside this script. Magisk sets $MODPATH.
+# Some recoveries invoke the script without a path (`sh update-binary`), so a
+# bare ${0%/*} can be the script's own name rather than a directory: fall back
+# to the working directory, which is where recovery runs it.
+MODPATH=${MODPATH:-${0%/*}}
+[ -d "$MODPATH" ] || MODPATH=.
+ZIP=${3:-}
+MODDIR=/data/adb/modules/kernist
+KROOT=/data/adb/kernist
+
+ui() { echo "  kernist: $*"; }
+
+# --- preconditions -------------------------------------------------------
+[ -d /data/adb ] || { ui "no /data/adb -- is this a rooted recovery?"; exit 1; }
+[ -d /data ] || { ui "/data not mounted -- decrypt first"; exit 1; }
+command -v unzip >/dev/null 2>&1 || { ui "unzip missing in recovery"; exit 1; }
+[ -d "$MODPATH" ] || { ui "cannot find the extracted zip contents"; exit 1; }
+
+# --- daemon (userspace) --------------------------------------------------
+ui "installing kernistd to $KROOT"
+mkdir -p "$KROOT" "$KROOT/logs" || { ui "cannot create $KROOT"; exit 1; }
+cp "$MODPATH"/kernistd/* "$KROOT"/ || { ui "failed to copy kernistd files"; exit 1; }
+chmod 755 "$KROOT/kernistd" 2>/dev/null || true
+chmod 600 "$KROOT"/*.py 2>/dev/null || true
+
+# kernistd is python. Android has no python3 in /system, so it only runs where
+# the device already has one (Termux, most custom ROMs). Say so rather than
+# pretending it will work.
+command -v python3 >/dev/null 2>&1 || \
+  ui "note: no python3 here; kernistd needs one (Termux or a ROM that ships it)"
+
+# --- module metadata -----------------------------------------------------
+ui "installing module to $MODDIR"
+mkdir -p "$MODDIR" || { ui "cannot create $MODDIR"; exit 1; }
+cp "$MODPATH/module.prop" "$MODDIR/module.prop" || { ui "module.prop copy failed"; exit 1; }
+
+# The manager APK is what the user actually opens. Recovery cannot run
+# `pm install`, so keep it where the module owns it and say how to install it.
+if [ -f "$MODPATH/kernist-manager.apk" ]; then
+  cp "$MODPATH/kernist-manager.apk" "$MODDIR/kernist-manager.apk"
+  chmod 644 "$MODDIR/kernist-manager.apk"
+  ui "manager APK at $MODDIR/kernist-manager.apk"
+  ui "install it after boot: pm install -r $MODDIR/kernist-manager.apk"
+fi
+
+# --- root reality --------------------------------------------------------
+ui "done: manager + daemon installed"
+ui "NOT root: flash a patched boot image for kernel-side root"
+
+# Magisk convention: these files uninstall/disable the module on next boot.
+rm -f "$MODDIR/remove" "$MODDIR/disable"
+exit 0

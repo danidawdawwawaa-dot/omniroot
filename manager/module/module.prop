@@ -1,0 +1,9 @@
+# kernist module
+# Installs the kernist manager app and the kernistd userspace daemon.
+# It does NOT provide kernel root: that needs a patched boot image.
+id=kernist
+name=kernist manager + daemon
+version=@VERSION@
+versionCode=@VERSION_CODE@
+author=kernist
+description=Installs the kernist manager app and the kernistd userspace daemon. Kernel root comes from a patched boot image, not from this zip.

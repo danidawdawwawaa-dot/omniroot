@@ -1,0 +1,3 @@
+#MAGISK
+# kernist manager + daemon module.
+# Kernel-side root is NOT part of this zip: it needs a patched boot image.
