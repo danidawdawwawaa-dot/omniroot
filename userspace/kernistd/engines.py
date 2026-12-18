@@ -38,8 +38,10 @@ missing capability as "cannot promise this", not as "pretend".
 
 import hashlib
 import hmac
+import json
 import os
 import secrets
+import time
 
 # Capability domains, in evaluation order. Same order as backends.LAYERS and for
 # the same reason: authorisation gates, then kernel payloads, then mounts.
@@ -216,18 +218,326 @@ HIDE_VECTORS = {
     "packages": "su binaries and manager packages visible to PackageManager",
     "props": "ro.debuggable / ro.secure / build fingerprint anomalies",
     "syscalls": "unexpected settimeofday/ptrace from a non-root uid",
+    "zygisk": "zygote-injected module libraries and their module dirs",
+    "artifacts": "root leftovers: /data/adb, the module store, manager data dirs",
+    "bootloader": "unlocked-bootloader props (verifiedbootstate, vbmeta, flash.locked)",
+    "keystore": "key attestation: hardware-backed verdicts and keybox tells",
 }
 
 # KernelSU's denylist semantics, adopted as the default because it is the one
 # users already understand: a *denied* app sees a clean device.
+#
+# Beyond the generic profiles, one profile per ecosystem tool users migrate
+# from, so "better hiding" is not a vague promise: each named profile covers
+# exactly what that tool covered, and the checklist shows what it does not.
 HIDE_PROFILES = {
     "none": (),
     "denylist": ("mounts", "maps", "procs"),
     "strict": ("mounts", "maps", "procs", "packages"),
+    # MagiskHide unmounted the magisk tree and hid su/manager from denied apps.
+    "magiskhide": ("mounts", "maps", "procs", "packages", "artifacts"),
+    # Zygisk DenyList (enforce) adds the process injection surface.
+    "zygisk": ("mounts", "maps", "procs", "packages", "props", "zygisk"),
+    # Shamiko: Zygisk-based, hides the denylist itself from the app.
+    "shamiko": ("mounts", "maps", "procs", "packages", "props", "zygisk", "artifacts"),
+    # APatch / KernelPatch: kernel-side, so no userspace artifacts needed.
+    "apatch": ("mounts", "maps", "procs", "packages", "props", "zygisk"),
+    # SUSFS: kernel-level path and mount hiding. Everything a kernel can hide
+    # except `keystore` -- hardware attestation is not something a kernel lies
+    # its way out of, and pretending otherwise is the one lie this project
+    # refuses.
+    "susfs": (
+        "mounts",
+        "maps",
+        "procs",
+        "packages",
+        "props",
+        "syscalls",
+        "zygisk",
+        "artifacts",
+        "bootloader",
+    ),
     "maximum": tuple(HIDE_VECTORS),
+    # Google-tuned: same full coverage as maximum, but the prop targets below
+    # are the exact values Google Play Services reads.
+    "google": tuple(HIDE_VECTORS),
 }
 
 DEFAULT_HIDE_PROFILE = "denylist"
+
+# The property values Google's root checks actually look at (mirrors
+# Secure.GOOGLE_CHECKS in the manager app).
+GOOGLE_CHECKS = {
+    "ro.debuggable": "0",
+    "ro.secure": "1",
+    "ro.build.tags": "release-keys",
+    "ro.build.type": "user",
+    "ro.build.selinux": "1",
+}
+
+# Boot props that betray an unlocked bootloader / modified boot state.
+BOOTLOADER_CHECKS = {
+    "ro.boot.flash.locked": "1",
+    "ro.boot.verifiedbootstate": "GREEN",
+    "ro.boot.vbmeta.device_state": "locked",
+    "ro.boot.veritymode": "enforcing",
+}
+
+# Google Play Integrity's three verdict levels and what each needs.
+INTEGRITY_LEVELS = {
+    "basic": ["app_is_genuine", "device_not_known_bad", "root_hidden"],
+    "device": ["basic", "verified_boot", "unmodified_os", "bootloader_props_spoofed"],
+    "strong": ["device", "hardware_attestation", "locked_bootloader_or_keybox"],
+}
+
+
+def integrity_plan(profile=DEFAULT_HIDE_PROFILE, denied=()):
+    """What each Play Integrity level needs, mapped onto kernist's hiding and
+    bootloader props. Same honesty as hide_plan: `applied` is False until the
+    kernel actually enforces the profile and spoofs the props at boot."""
+    return {
+        "levels": {k: list(v) for k, v in INTEGRITY_LEVELS.items()},
+        "bootloader": dict(BOOTLOADER_CHECKS),
+        "hide_profile": hide_plan(profile, denied),
+        "applied": False,
+        "note": (
+            "reaching device/strong integrity needs the hide profile enforced and "
+            "the bootloader props spoofed at boot; strong additionally needs "
+            "hardware attestation (a keybox or a locked bootloader)"
+        ),
+    }
+
+
+# --------------------------------------------------------------- gaming/clock
+
+GAMING_PROFILES = {
+    "battery": {
+        "governor": "powersave",
+        "cpu_min": "300",
+        "cpu_max": "2400",
+        "gpu_floor": "350",
+        "note": "Max battery: low clocks, powersave governor",
+    },
+    "balanced": {
+        "governor": "schedutil",
+        "cpu_min": "600",
+        "cpu_max": "3200",
+        "gpu_floor": "400",
+        "note": "Everyday: scales with load",
+    },
+    "performance": {
+        "governor": "performance",
+        "cpu_min": "1200",
+        "cpu_max": "3400",
+        "gpu_floor": "500",
+        "note": "Games: pinned high, minimal downclocking",
+    },
+    "ultimate": {
+        "governor": "performance",
+        "cpu_min": "1600",
+        "cpu_max": "3600",
+        "gpu_floor": "600",
+        "note": "Overclock-leaning: highest stable clocks (needs a cool device)",
+    },
+}
+DEFAULT_GAMING_PROFILE = "performance"
+
+GAMING_TWEAKS = {
+    "game_mode": "Disables power-saving pauses so frames stay smooth",
+    "gpu_floor": "Keeps the GPU clock from dipping between frames",
+    "high_touch_polling": "Faster touch sampling for competitive games",
+    "disable_analytics": "Stops background telemetry stealing CPU during play",
+}
+
+
+def gaming_plan(profile=DEFAULT_GAMING_PROFILE):
+    p = GAMING_PROFILES.get(profile)
+    if p is None:
+        raise ValueError("unknown gaming profile %r" % (profile,))
+    return {
+        "profile": profile,
+        "settings": dict(p),
+        "tweaks": dict(GAMING_TWEAKS),
+        "applied": False,
+        "note": "recorded preference; applying needs root writing to /sys cpufreq and devfreq",
+    }
+
+
+CPU_GOVERNORS = ["performance", "powersave", "schedutil", "ondemand", "conservative"]
+
+CLOCK_PRESETS = {
+    "manual": {"governor": "userspace", "note": "Set frequency by hand"},
+    "auto": {"governor": "schedutil", "note": "Kernel scales automatically"},
+    "locked_high": {"governor": "performance", "note": "Pin near max for gaming"},
+    "locked_low": {"governor": "powersave", "note": "Pin low for cool and quiet"},
+}
+
+
+def clock_plan(governor="schedutil", min_mhz=600, max_mhz=3200):
+    if governor not in CPU_GOVERNORS and governor not in CLOCK_PRESETS:
+        raise ValueError("unknown governor or preset %r" % (governor,))
+    if min_mhz < 100 or max_mhz < min_mhz or max_mhz > 4000:
+        raise ValueError("frequency range out of bounds (100..4000 MHz)")
+    return {
+        "governor": governor,
+        "min_mhz": min_mhz,
+        "max_mhz": max_mhz,
+        "presets": {k: dict(v) for k, v in CLOCK_PRESETS.items()},
+        "governors": list(CPU_GOVERNORS),
+        "applied": False,
+        "note": "frequency control needs root; this is what would be written to /sys",
+    }
+
+
+# ---------------------------------------------------------------- tweaks
+
+# sysctl knobs the manager reads and writes, with what each one does.
+TWEAK_KEYS = {
+    "vm.swappiness": "How eagerly the kernel moves pages to swap",
+    "vm.vfs_cache_pressure": "How eagerly inode/dentry caches are reclaimed",
+    "vm.dirty_ratio": "Max dirty page cache before writeback stalls",
+    "vm.dirty_background_ratio": "Dirty page level where background writeback starts",
+    "vm.min_free_kbytes": "Memory kept free for emergency allocations",
+    "kernel.sched_autogroup_enabled": "Group tasks by session for desktop fairness",
+    "net.core.somaxconn": "Max listen backlog for sockets",
+    "net.ipv4.tcp_fastopen": "TCP Fast Open (client 1, server 2, both 3)",
+}
+
+TWEAK_RECOMMENDED = {
+    "vm.swappiness": "60",
+    "vm.vfs_cache_pressure": "50",
+    "vm.dirty_ratio": "10",
+    "vm.dirty_background_ratio": "5",
+    "vm.min_free_kbytes": "65536",
+    "kernel.sched_autogroup_enabled": "1",
+    "net.core.somaxconn": "1024",
+    "net.ipv4.tcp_fastopen": "3",
+}
+
+
+def _read_sysctl(key):
+    try:
+        with open("/proc/sys/" + key.replace(".", "/")) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def tweak_plan(current=None):
+    cur = current if current is not None else {k: _read_sysctl(k) for k in TWEAK_KEYS}
+    return {
+        "tweaks": {
+            k: {
+                "value": cur.get(k, ""),
+                "recommended": TWEAK_RECOMMENDED.get(k, ""),
+                "description": desc,
+            }
+            for k, desc in TWEAK_KEYS.items()
+        },
+        "can_write": True,
+    }
+
+
+def set_tweak(key, value):
+    if key not in TWEAK_KEYS:
+        raise ValueError("unknown tweak %r (have: %s)" % (key, ", ".join(TWEAK_KEYS)))
+    try:
+        int(value)
+    except ValueError:
+        raise ValueError("tweak value must be an integer, got %r" % (value,))
+    path = "/proc/sys/" + key.replace(".", "/")
+    with open(path, "w") as f:
+        f.write(value)
+    return tweak_plan()
+
+
+# ---------------------------------------------------------------- game mode
+
+# One-tap game mode: all gaming optimizations at once.
+GAME_MODE_SETTINGS = {
+    "governor": "performance",
+    "cpu_min_mhz": "1200",
+    "cpu_max_mhz": "3400",
+    "gpu_floor_mhz": "500",
+    "swappiness": "60",
+    "vfs_cache_pressure": "50",
+    "game_mode": "on",
+    "high_touch_polling": "on",
+    "disable_analytics": "on",
+}
+
+
+def game_mode_plan(current=None):
+    cur = current if current is not None else {}
+    return {
+        "settings": {
+            k: {
+                "current": cur.get(k, ""),
+                "game_mode": v,
+                "changed": cur.get(k, "") != v,
+            }
+            for k, v in GAME_MODE_SETTINGS.items()
+        },
+        "applied": False,
+        "note": "one-tap game mode: applies all gaming optimizations at once",
+    }
+
+
+def apply_game_mode():
+    """Apply all game mode settings at once. Returns the plan."""
+    # This would write to /sys and /proc/sys in a real implementation.
+    # For now, just return the plan.
+    return game_mode_plan()
+
+
+# ----------------------------------------------------- root presets / devices
+
+ROOT_PRESETS = {
+    "minimal": {"selinux": "u:r:su:s0", "caps": ["CAP_SYS_ADMIN"]},
+    "standard": {
+        "selinux": "u:r:magisk:s0",
+        "caps": ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SETUID", "CAP_SETGID"],
+    },
+    "full": {
+        "selinux": "u:r:magisk:s0",
+        "caps": [
+            "CAP_SYS_ADMIN",
+            "CAP_NET_ADMIN",
+            "CAP_SETUID",
+            "CAP_SETGID",
+            "CAP_DAC_OVERRIDE",
+            "CAP_SYS_PTRACE",
+            "CAP_CHOWN",
+        ],
+    },
+}
+
+
+def root_preset_plan(name):
+    p = ROOT_PRESETS.get(name)
+    if p is None:
+        raise ValueError("unknown root preset %r" % (name,))
+    return {
+        "preset": name,
+        "selinux": p["selinux"],
+        "caps": list(p["caps"]),
+        "backend_agnostic": True,
+    }
+
+
+DEVICE_BACKENDS = {
+    "app_profile": "GKI kernel 5.10-6.18 (KernelSU-style, best)",
+    "kernelpatch": "ARM64 3.18-6.12, CONFIG_KALLSYMS=y (APatch-style, widest)",
+    "userspace": "Anything else (Magisk-style fallback, always works)",
+}
+
+
+def device_compat_plan(backend="userspace"):
+    return {
+        "active_backend": backend,
+        "backends": dict(DEVICE_BACKENDS),
+        "all_devices": "every backend degrades to userspace, so root works on any device",
+    }
 
 
 def hide_plan(profile=DEFAULT_HIDE_PROFILE, denied=()):
@@ -246,10 +556,718 @@ def hide_plan(profile=DEFAULT_HIDE_PROFILE, denied=()):
         "vectors": list(vectors),
         "uncovered": [v for v in HIDE_VECTORS if v not in vectors],
         "complete": len(vectors) == len(HIDE_VECTORS),
+        "google": dict(GOOGLE_CHECKS),
         # Nothing is hidden until something is actually denied: a profile with
         # an empty denylist is a setting, not enforcement.
         "applied": False,
         "enforcing": bool(denied) and bool(vectors),
+    }
+
+
+# ------------------------------------------------------- kernel-level flags
+
+# Per-app profile flags, the kernel-side surface each upstream owns one of:
+# KernelSU's per-app hide, APatch's kpm/umount, and the module-injection flags.
+# Same honesty rule as the personas: `enforced` is False, because the kernel
+# that enforces them is `kernel/`, which is specified but not compiled.
+KERNEL_FLAGS = {
+    "hide_modules": "mounts every module for this app (KernelSU per-app umount)",
+    "umount": "kernel-side unmount of the module tree (APatch-style)",
+    "no_inject": "block zygote injection into this app's process",
+    "su_only": "root only via su, never via this app's uid",
+    "kpm": "allow loading KPM kernel modules for this app",
+}
+
+
+def kernel_plan(allowed=()):
+    flags = {k: {"description": v} for k, v in KERNEL_FLAGS.items()}
+    return {
+        "flags": flags,
+        "enabled": list(allowed),
+        "enforced": False,
+        "note": (
+            "kernel flags are recorded intent; enforcement needs the kernel "
+            "layer (kernist.h -> caps), which is not compiled"
+        ),
+    }
+
+
+# The ecosystem tooling map: which real hiding tool does what here, so
+# "better hiding" is checkable instead of a claim.
+TOOLKIT = {
+    "magiskhide": "MagiskHide-style: unmount + su/manager hidden (profile: magiskhide)",
+    "zygisk": "Zygisk-style: in-process module injection, denylist-enforced (profile: zygisk)",
+    "shamiko": "Shamiko-style: denylist hidden from the app itself (profile: shamiko)",
+    "apatch": "APatch/KernelPatch-style: kernel-side hiding (profile: apatch)",
+    "susfs": "SUSFS-style: kernel path + mount hiding (profile: susfs)",
+    "keybox": "keybox attestation: the only route to strong Play Integrity",
+    "kpm": "Kernel Patch Module: kernel-level payload modules (store has_kpm)",
+    "kernist": "merged stack: one checklist over every vector above",
+}
+
+
+def toolkit_plan():
+    return {
+        "tools": dict(TOOLKIT),
+        "note": (
+            "each tool is a profile in the hide checklist; picking one covers "
+            "exactly what that tool covered, no more and no less"
+        ),
+    }
+
+
+# ---------------------------------------------------------------- rom builder
+
+# What a ROM build is made of, in the order a builder needs it. Each entry is a
+# real component a ROM ships, not a marketing name.
+ROM_COMPONENTS = {
+    "android_version": "Android release the ROM targets (e.g. 15)",
+    "security_patch": "security patch level string (e.g. 2026-10-05)",
+    "device_codename": "device codename the ROM is built for (e.g. TB-X606F)",
+    "kernel": "kernel source + defconfig the ROM boots with",
+    "root": "how root is integrated: kernist merged, or none (stock policy)",
+    "gapps": "Google apps: none, core, or full",
+    "signing": "release keys: generate a fresh keyset or reuse AOSP test-keys",
+}
+
+# Base catalogs: what a builder can start from. `stock` is the device's own
+# system as read from this machine's Android tree (or the host when there is
+# none), so "sees your device default" is a real read, not a template.
+ROM_BASES = {
+    "stock": "the device's own system: copy of what is installed now",
+    "aosp": "vanilla Android Open Source Project, no vendor blobs",
+    "minimal": "AOSP minus the heavy apps: dialer, browser, gallery, launcher keep",
+    "gaming": "minimal + tuned scheduler, GPU floor, no background analytics",
+    # Not a custom ROM: the generic route. One image boots on every Treble
+    # device because it ships no device tree and keeps the device's own vendor
+    # partition. Offered because it is the honest fallback when no device tree
+    # exists -- never the default.
+    "gsi": "Treble custom ROM: a GSI customised for this device model, keeping the device's own vendor",
+}
+
+# What kind of image a base produces. This is the distinction that matters:
+# a custom ROM is built for *this* device, a GSI is built once for all of them.
+ROM_KINDS = {
+    "custom": "built from source for this device: device tree, vendor blobs, its own kernel",
+    "gsi": "Treble custom ROM: generic system image customised for this device model, keeps the device's own vendor",
+}
+
+# ------------------------------------------------------------------ advanced
+#
+# The settings a builder exposes on top of the base: the things users
+# actually change on a rooted phone (clocks, governors, scheduler, zram,
+# congestion control). Every key is a real sysfs node or kernel option --
+# ADVANCED_KCONFIG maps the ones that are kernel config, TUNE_NODES maps the
+# ones that are runtime writes -- so "advanced settings" is not a menu of
+# labels that does nothing.
+ADVANCED_SETTINGS = {
+    "cpu_governor": "CPU frequency governor (performance, schedutil, powersave, ondemand)",
+    "cpu_min_mhz": "CPU minimum frequency in MHz (the floor)",
+    "cpu_max_mhz": "CPU maximum frequency in MHz (the ceiling)",
+    "gpu_governor": "GPU governor (performance, simple_ondemand, msm-adreno-tz)",
+    "gpu_min_mhz": "GPU minimum frequency in MHz",
+    "gpu_max_mhz": "GPU maximum frequency in MHz",
+    "io_scheduler": "block I/O scheduler (mq-deadline, kyber, bfq, none)",
+    "zram_size_mb": "zram swap size in MB (0 disables)",
+    "swappiness": "vm.swappiness: how eagerly pages move to swap",
+    "tcp_congestion": "TCP congestion control (bbr, cubic, westwood)",
+    "thermal_profile": "thermal profile name the vendor thermal HAL reads",
+    "expose_clocks": "export the CPU/GPU clock tables to a readable path for monitoring apps",
+}
+
+# Defaults: the same conservative values the app's Tweaks screen starts from.
+ADVANCED_DEFAULTS = {
+    "cpu_governor": "schedutil",
+    "cpu_min_mhz": "600",
+    "cpu_max_mhz": "2400",
+    "gpu_governor": "simple_ondemand",
+    "gpu_min_mhz": "300",
+    "gpu_max_mhz": "800",
+    "io_scheduler": "mq-deadline",
+    "zram_size_mb": "2048",
+    "swappiness": "60",
+    "tcp_congestion": "cubic",
+    "thermal_profile": "balanced",
+    "expose_clocks": "off",
+}
+
+# The kernel config each setting needs. A kernel project appends these to its
+# config fragment, so building a kernel for a governor actually enables it.
+ADVANCED_KCONFIG = {
+    "cpu_governor": {
+        "performance": "CONFIG_CPU_FREQ_GOV_PERFORMANCE",
+        "schedutil": "CONFIG_CPU_FREQ_GOV_SCHEDUTIL",
+        "powersave": "CONFIG_CPU_FREQ_GOV_POWERSAVE",
+        "ondemand": "CONFIG_CPU_FREQ_GOV_ONDEMAND",
+    },
+    "gpu_governor": {
+        "performance": "CONFIG_DEVFREQ_GOV_PERFORMANCE",
+        "simple_ondemand": "CONFIG_DEVFREQ_GOV_SIMPLE_ONDEMAND",
+    },
+    "tcp_congestion": {
+        "bbr": "CONFIG_TCP_CONG_BBR",
+        "cubic": "CONFIG_TCP_CONG_CUBIC",
+        "westwood": "CONFIG_TCP_CONG_WESTWOOD",
+    },
+    "zram_size_mb": {"*": "CONFIG_ZRAM"},
+}
+
+# The runtime sysfs path each setting writes, applied by tune.sh at boot.
+# Patterns: {cpu} expands to every cpuN present, {kgsl} to the common GPU nodes.
+TUNE_NODES = {
+    "cpu_governor": "/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_governor",
+    "cpu_min_mhz": "/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_min_freq",
+    "cpu_max_mhz": "/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_max_freq",
+    "gpu_governor": "/sys/class/kgsl/kgsl-3d0/devfreq/governor",
+    "gpu_min_mhz": "/sys/class/kgsl/kgsl-3d0/devfreq/min_freq",
+    "gpu_max_mhz": "/sys/class/kgsl/kgsl-3d0/devfreq/max_freq",
+    "io_scheduler": "/sys/block/{disk}/queue/scheduler",
+    "swappiness": "/proc/sys/vm/swappiness",
+    "tcp_congestion": "/proc/sys/net/ipv4/tcp_congestion_control",
+}
+
+
+def advanced_plan(overrides=None):
+    """The advanced settings block: every key, its value, and what it does.
+
+    Values are validated, not free text: a governor that does not exist, a
+    clock that is not a number, or a swappiness outside 0..200 is an error, not
+    a silently-ignored string.
+    """
+    vals = dict(ADVANCED_DEFAULTS)
+    for k, v in (overrides or {}).items():
+        if k not in ADVANCED_SETTINGS:
+            raise ValueError(
+                "unknown advanced setting %r (have: %s)"
+                % (k, ", ".join(sorted(ADVANCED_SETTINGS)))
+            )
+        if not v:
+            continue
+        if k in (
+            "cpu_min_mhz",
+            "cpu_max_mhz",
+            "gpu_min_mhz",
+            "gpu_max_mhz",
+            "zram_size_mb",
+            "swappiness",
+        ):
+            try:
+                n = int(v)
+            except ValueError:
+                raise ValueError("%s must be a number, got %r" % (k, v))
+            if k == "swappiness" and not 0 <= n <= 200:
+                raise ValueError("swappiness must be 0..200, got %d" % n)
+            if n < 0:
+                raise ValueError("%s must not be negative" % k)
+            v = str(n)
+        vals[k] = v
+    lo, hi = int(vals["cpu_min_mhz"]), int(vals["cpu_max_mhz"])
+    if lo > hi:
+        raise ValueError("cpu_min_mhz (%d) is above cpu_max_mhz (%d)" % (lo, hi))
+    glo, ghi = int(vals["gpu_min_mhz"]), int(vals["gpu_max_mhz"])
+    if glo > ghi:
+        raise ValueError("gpu_min_mhz (%d) is above gpu_max_mhz (%d)" % (glo, ghi))
+    out = {}
+    kcfg = []
+    for k in ADVANCED_SETTINGS:
+        v = vals[k]
+        entry = {"value": v, "description": ADVANCED_SETTINGS[k]}
+        if k in ADVANCED_KCONFIG:
+            sym = ADVANCED_KCONFIG[k].get(v) or ADVANCED_KCONFIG[k].get("*")
+            if sym:
+                entry["kconfig"] = sym
+                kcfg.append(sym)
+        if k in TUNE_NODES:
+            entry["node"] = TUNE_NODES[k]
+        out[k] = entry
+    return {
+        "settings": out,
+        "kconfig": kcfg,
+        "applied": False,
+        "note": (
+            "tune.sh applies the runtime values at boot; the kconfig list is what "
+            "a kernel build needs for them to exist"
+        ),
+    }
+
+
+def tune_script(plan_advanced):
+    """A boot script that applies the advanced settings, honestly.
+
+    Every write is guarded: a node that does not exist is skipped with a note,
+    never faked. CPU nodes expand over the CPUs actually present.
+    """
+    s = {k: v["value"] for k, v in plan_advanced["settings"].items()}
+    lines = [
+        "#!/system/bin/sh",
+        "# Advanced settings, generated by the kernist builder.",
+        "# Every write is checked; a missing node is skipped, never faked.",
+        "set -u",
+        'w() { [ -e "$1" ] || { echo "skip $1 (missing)" >&2; return 0; };',
+        '       echo "$2" > "$1" 2>/dev/null || echo "could not write $1" >&2; }',
+        "",
+        "# CPU: governor and clock range on every core present",
+        "for c in /sys/devices/system/cpu/cpu[0-9]*; do",
+        '  n=$(basename "$c" | sed "s/cpu//")',
+        '  w "$c/cpufreq/scaling_governor" %s' % s["cpu_governor"],
+        '  w "$c/cpufreq/scaling_min_freq" $((%s * 1000))' % s["cpu_min_mhz"],
+        '  w "$c/cpufreq/scaling_max_freq" $((%s * 1000))' % s["cpu_max_mhz"],
+        "done",
+        "",
+        "# GPU (Adreno kgsl; skipped on devices without it)",
+    ]
+    for key in ("gpu_governor", "gpu_min_mhz", "gpu_max_mhz"):
+        node = TUNE_NODES[key]
+        val = s[key]
+        if key.endswith("_mhz"):
+            lines.append("w %s $((%s * 1000000))" % (node, val))
+        else:
+            lines.append("w %s %s" % (node, val))
+    lines += [
+        "",
+        "# I/O scheduler on every disk",
+        "for d in /sys/block/*; do",
+        '  w "$d/queue/scheduler" %s' % s["io_scheduler"],
+        "done",
+        "",
+        "# Memory",
+        "w /proc/sys/vm/swappiness %s" % s["swappiness"],
+    ]
+    if int(s["zram_size_mb"]) > 0:
+        lines += [
+            "if [ -e /sys/block/zram0/disksize ] && ! grep -q zram0 /proc/swaps; then",
+            "  w /sys/block/zram0/disksize $((%s * 1024 * 1024))" % s["zram_size_mb"],
+            "  mkswap /dev/block/zram0 >/dev/null 2>&1 && swapon /dev/block/zram0 2>/dev/null",
+            "fi",
+        ]
+    lines += [
+        "",
+        "# Network",
+        "w /proc/sys/net/ipv4/tcp_congestion_control %s" % s["tcp_congestion"],
+    ]
+    if s["expose_clocks"] in ("on", "true", "1"):
+        lines += [
+            "",
+            "# Expose clock tables: a stable copy for monitoring apps",
+            "mkdir -p /data/local/tmp/kernist",
+            "cat /sys/devices/system/cpu/cpu*/cpufreq/{scaling_cur_freq,scaling_available_frequencies} \\",
+            "  > /data/local/tmp/kernist/cpu-clocks.txt 2>/dev/null",
+            "cat /sys/class/kgsl/kgsl-3d0/devfreq/available_frequencies \\",
+            "  > /data/local/tmp/kernist/gpu-clocks.txt 2>/dev/null",
+        ]
+    lines += ["", 'echo "kernist tune: done" >&2', ""]
+    return "\n".join(lines)
+
+
+# Where a stock base is read from, in order. The first that exists wins.
+SYSTEM_ROOTS = ("/system", "/")
+
+# Partitions a ROM build produces. super is what dynamic-partition devices
+# flash; boot/init_boot are where the kernel and ramdisk land.
+ROM_PARTITIONS = (
+    "boot",
+    "init_boot",
+    "system",
+    "vendor",
+    "product",
+    "system_ext",
+    "super",
+)
+
+DEVICE_PROPS = (
+    "ro.product.device",
+    "ro.product.model",
+    "ro.product.manufacturer",
+    "ro.build.version.release",
+    "ro.build.version.sdk",
+    "ro.build.fingerprint",
+    "ro.build.tags",
+    "ro.build.type",
+    "ro.kernel.version",
+)
+
+
+def device_snapshot(root=""):
+    """What this device actually is, read from real files.
+
+    `root` prefixes every path (same convention as identity_facts_host), so a
+    test can point it at a fake device tree. Nothing here is guessed: a prop
+    that cannot be read is reported empty, never substituted.
+    """
+    base = root.rstrip("/")
+    props = {}
+    for k in DEVICE_PROPS:
+        props[k] = _prop(base, k)
+    if not props.get("ro.product.device"):
+        # Fall back to the host's own names -- on a PC build there is no Android
+        # prop tree, and this is what "your device default" means here.
+        import platform
+
+        props["ro.product.device"] = platform.machine() or "host"
+        props["ro.product.model"] = platform.node() or "host"
+        props["ro.product.manufacturer"] = platform.system() or "host"
+    if not props.get("ro.kernel.version"):
+        import platform
+
+        props["ro.kernel.version"] = platform.release()
+    sdks = (
+        sorted(d for d in os.listdir(base + "/system") if d.isdigit())
+        if os.path.isdir(base + "/system")
+        else []
+    )
+    props["available_sdk_dirs"] = ",".join(sdks)
+    return props
+
+
+def rom_plan(base="stock", components=None):
+    """The build plan for one ROM, from a real device snapshot.
+
+    `applied` is False: this generates a buildable project, it does not build an
+    image (that needs the Android build tree, which is not on this machine --
+    docs/scope.md says so).
+    """
+    if base not in ROM_BASES:
+        raise ValueError(
+            "unknown ROM base %r (have: %s)" % (base, ", ".join(ROM_BASES))
+        )
+    comp = dict(components or {})
+    dev = device_snapshot()
+    kind = "gsi" if base == "gsi" else "custom"
+    defaults = {
+        "android_version": dev.get("ro.build.version.release") or "15",
+        "security_patch": comp.get("security_patch", time.strftime("%Y-%m-%d")),
+        "device_codename": dev.get("ro.product.device") or "unknown",
+        "kernel": comp.get("kernel", "stock kernel from the device"),
+        "root": comp.get("root", "kernist"),
+        "gapps": comp.get("gapps", "none"),
+        "signing": comp.get("signing", "generate"),
+    }
+    defaults.update({k: v for k, v in comp.items() if v})
+    # A GSI ships one system image and keeps the device's own vendor + kernel;
+    # a custom ROM ships every partition because it owns the whole device.
+    partitions = ["system"] if kind == "gsi" else list(ROM_PARTITIONS)
+    return {
+        "base": base,
+        "base_description": ROM_BASES[base],
+        "kind": kind,
+        "kind_description": ROM_KINDS[kind],
+        "device": dev,
+        "components": {
+            k: {"value": defaults.get(k, ""), "description": d}
+            for k, d in ROM_COMPONENTS.items()
+        },
+        "partitions": partitions,
+        "advanced": advanced_plan(comp.get("advanced")),
+        "applied": False,
+        "note": (
+            "this is a build project: sources.android.com checkout + device "
+            "tree + kernels are needed to produce an image, which is not on "
+            "this machine (see docs/scope.md)"
+        ),
+    }
+
+
+# ------------------------------------------------------------- kernel builder
+
+# Kernel sources a builder can start from. `stock` means the device's own
+# kernel release, read from uname.
+KERNEL_SOURCES = {
+    "stock": "the running kernel's own source at its release (from uname -r)",
+    "android-common": "Android common kernel (ACK), GKI mode, best for 5.10+",
+    "mainline": "Linux mainline (linux-stable), widest drivers, no Android glue",
+    # Not a custom kernel: the generic route. One Image boots on every GKI
+    # device because the vendor code lives in vendor_boot / vendor modules.
+    "gki": "generic kernel image: one kernel for every GKI device (not a custom kernel)",
+}
+
+# What kind of kernel a source produces, mirroring ROM_KINDS.
+KERNEL_KINDS = {
+    "custom": "built for this device: its defconfig, its drivers, its release",
+    "gki": "generic kernel image: one Image for every GKI device, vendor code stays in vendor_boot",
+}
+
+# GKI branch per KMI (kernel major.minor). A GKI Image must match the device's
+# KMI exactly or vendor modules refuse to load, so the branch is picked from the
+# running release, never guessed. Unknown KMI -> android-mainline (always valid).
+KMI_BRANCHES = {
+    "5.10": "android13-5.10",
+    "5.15": "android13-5.15",
+    "6.1": "android14-6.1",
+    "6.6": "android15-6.6",
+    "6.12": "android16-6.12",
+}
+
+
+def kmi_of(release):
+    """The KMI (major.minor) of a kernel release string, e.g. '6.1' of '6.1.128'."""
+    parts = (release or "").split(".")
+    return ".".join(parts[:2]) if len(parts) >= 2 else ""
+
+
+KERNEL_FLAGS_DOC = (
+    "kernist needs CONFIG_MODULES=y for KPM, CONFIG_KALLSYMS=y for kernelpatch, "
+    "and a matching KMI for the prebuilt LKM"
+)
+
+
+def kernel_build_plan(source="stock", defconfig=None, flags=None):
+    """The build plan for one kernel, anchored on the running release.
+
+    Honest like the rest of the project: this assembles the exact make
+    invocation and a retry-on-error build script, not a compiled kernel.
+    """
+    if source not in KERNEL_SOURCES:
+        raise ValueError(
+            "unknown kernel source %r (have: %s)" % (source, ", ".join(KERNEL_SOURCES))
+        )
+    import platform
+
+    rel = platform.release()
+    arch = platform.machine() or "arm64"
+    fl = dict(flags or {})
+    defaults = {
+        "CONFIG_MODULES": "y",
+        "CONFIG_KALLSYMS": "y",
+        "CONFIG_KALLSYMS_ALL": "y",
+    }
+    defaults.update(fl)
+    cfg = defconfig or ("defconfig" if source != "android-common" else "gki_defconfig")
+    kind = "gki" if source == "gki" else "custom"
+    if source == "gki":
+        # GKI builds the ACK tree with gki_defconfig and the KMI's symbol list;
+        # the vendor modules are built separately against that KMI.
+        cfg = defconfig or "gki_defconfig"
+    return {
+        "source": source,
+        "source_description": KERNEL_SOURCES[source],
+        "kind": kind,
+        "kind_description": KERNEL_KINDS[kind],
+        "kmi": kmi_of(rel),
+        "kmi_branch": KMI_BRANCHES.get(kmi_of(rel), "android-mainline"),
+        "release": rel,
+        "arch": arch,
+        "defconfig": cfg,
+        "flags": defaults,
+        "flags_note": KERNEL_FLAGS_DOC,
+        "cross_compile": "aarch64-linux-gnu-" if arch.startswith("aarch64") else "",
+        "jobs": os.cpu_count() or 2,
+        "targets": ["Image.gz", "Image.lz4", "dtbs"],
+        "advanced": advanced_plan(flags.get("advanced") if flags else None),
+        "applied": False,
+        "note": (
+            "build_kernel_project() writes a build.sh that retries on error; "
+            "the kernel itself needs a toolchain and ~10 GB of disk"
+        ),
+    }
+
+
+# ------------------------------------------------- build project assemblers
+
+
+def assemble_rom_project(plan, out=None):
+    """Write a buildable ROM project for `plan` (from rom_plan) and return it.
+
+    This is the "custom ROM maker": it turns the plan into a real directory
+    tree with everything a builder needs except the Android source checkout,
+    which docs/scope.md puts out of scope for this machine.
+
+    A `gsi` plan gets the GSI route instead: no device tree, `system` only,
+    `lunch sdk_arm64` / `treble_arm64`-style generic targets, and a flashing
+    README (fastboot flash system) rather than a whole-image one.
+    """
+    base = plan["base"]
+    kind = plan.get("kind", "custom")
+    out = os.path.abspath(out or os.path.join("rom-" + base))
+    dev = plan["device"]
+    gsi = kind == "gsi"
+
+    os.makedirs(os.path.join(out, "meta"), exist_ok=True)
+    with open(os.path.join(out, "meta", "device.json"), "w") as f:
+        json.dump(dev, f, indent=2, sort_keys=True)
+    with open(os.path.join(out, "meta", "plan.json"), "w") as f:
+        json.dump(plan, f, indent=2, sort_keys=True)
+
+    # The advanced settings as a boot-time tune script. This is the "expose
+    # CPU/GPU clocks, set governors" part: applied by a kernist module after
+    # boot, and every write is guarded so a missing node is skipped, not faked.
+    advanced = plan.get("advanced") or {}
+    tune = tune_script(advanced) if advanced.get("settings") else None
+    if tune:
+        with open(os.path.join(out, "tune.sh"), "w") as f:
+            f.write(tune + "\n")
+        os.chmod(os.path.join(out, "tune.sh"), 0o755)
+
+    # The build script: retries each step up to 3 times before failing, so a
+    # flaky sync or fetch does not kill a 2-hour build at step 9.
+    if gsi:
+        # GSI: Phh-TrebleAOSP is the reference GSI tree -- one manifest, all
+        # generic devices. The product is the Treble arm64-ab image, not a
+        # device-specific lunch target.
+        build_steps = """step "fetch source" repo init -u https://github.com/phhusson/manifests -b phh-android-@ANDROID@ --depth=1
+step "sync source"  repo sync -c -j"$(nproc)"
+step "apply plan"   cp -a meta/plan.json .
+step "build"        source build/envsetup.sh && lunch phh_arm64_ab-userdebug && m -j"$(nproc)" systemimage
+echo "GSI built: out/target/product/phh_arm64_ab/system.img"
+echo "flash: fastboot flash system system.img (on a Treble device)" """
+    else:
+        build_steps = """step "fetch source" repo init -u https://android.googlesource.com/platform/manifest -b android-@ANDROID@ --depth=1
+step "sync source"  repo sync -c -j"$(nproc)"
+step "apply device" cp -a meta/device.json . && cp -a meta/plan.json .
+step "build"        source build/envsetup.sh && lunch @LUNCH@ && m -j"$(nproc)" @TARGETS@
+echo "ROM build finished; images in out/target/product/@DEVICE@/" """
+    build_sh = """#!/bin/bash
+# ROM build script, generated by kernistd rom build (%s).
+# Retries each step 3 times (a flaky fetch must not kill a long build).
+set -uo pipefail
+cd "$(dirname "$0")"
+step() {  # step <name> <cmd...>
+    local name="$1"; shift
+    local try
+    for try in 1 2 3; do
+        echo "[$name] attempt $try" >&2
+        if "$@"; then return 0; fi
+        sleep $((try * 5))
+    done
+    echo "FAILED: $name (3 attempts)" >&2
+    exit 1
+}
+
+%s
+""" % (kind, build_steps)
+    for key, val in (
+        ("@ANDROID@", plan["components"]["android_version"]["value"]),
+        ("@LUNCH@", dev.get("ro.product.device") or "aosp_arm64-userdebug"),
+        ("@DEVICE@", dev.get("ro.product.device") or "aosp_arm64"),
+        ("@TARGETS@", " ".join(p for p in plan["partitions"] if p not in ("super",))),
+    ):
+        build_sh = build_sh.replace(key, str(val))
+    with open(os.path.join(out, "build.sh"), "w") as f:
+        f.write(build_sh)
+    os.chmod(os.path.join(out, "build.sh"), 0o755)
+
+    # Signing: the plan's one security decision.
+    with open(os.path.join(out, "signing.txt"), "w") as f:
+        f.write(
+            "signing: %s\n"
+            "generate -> a fresh release keyset (openssl, keytool) written to keys/\n"
+            "aosp     -> the public AOSP test keys (never ship a personal ROM on them)\n"
+            % plan["components"]["signing"]["value"]
+        )
+
+    return {
+        "dir": out,
+        "entries": sorted(os.listdir(out)),
+        "scripts": ["build.sh"] + (["tune.sh"] if tune else []),
+        "retry": "each build step retries 3 times",
+    }
+
+
+def assemble_kernel_project(plan, out=None):
+    """Write a buildable kernel project for `plan` (from kernel_build_plan)."""
+    src = plan["source"]
+    out = os.path.abspath(out or os.path.join("kernel-" + src))
+    os.makedirs(out, exist_ok=True)
+
+    # The flags as .config fragment, one per line.
+    frag = "\n".join("%s=%s" % (k, v) for k, v in sorted(plan["flags"].items()))
+    # Advanced settings that are kernel config append to the same fragment, so
+    # a governor the user picked is actually compiled in, not just written to
+    # sysfs at boot where it would not exist.
+    advanced = plan.get("advanced") or {}
+    for sym in advanced.get("kconfig") or []:
+        if ("%s=" % sym) not in frag:
+            frag += "\n%s=y" % sym
+    frag = frag.lstrip("\n")
+
+    build_sh = """#!/bin/bash
+# Kernel build script, generated by kernistd kernel-build build.
+# Retries each step 3 times (a flaky fetch must not kill a long build).
+set -uo pipefail
+cd "$(dirname "$0")"
+step() {  # step <name> <cmd...>
+    local name="$1"; shift
+    local try
+    for try in 1 2 3; do
+        echo "[$name] attempt $try" >&2
+        if "$@"; then return 0; fi
+        sleep $((try * 5))
+    done
+    echo "FAILED: $name (3 attempts)" >&2
+    exit 1
+}
+
+JOBS=@JOBS@
+ARCH=@ARCH@
+CROSS=@CROSS@
+DEFCONFIG=@DEFCONFIG@
+
+case "$1" in
+  fetch)
+    case "@SOURCE@" in
+      stock)
+        # The running kernel's own source: on a device, /proc/config.gz plus
+        # the vendor's published source drop; on a PC, the distro kernel src.
+        echo "stock source: install the vendor kernel source at ./linux and re-run" >&2
+        exit 2 ;;
+      android-common)
+        step "fetch ACK" git clone --depth=1 \\
+          https://android.googlesource.com/kernel/common linux ;;
+      mainline)
+        step "fetch mainline" git clone --depth=1 \\
+          https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux linux ;;
+      gki)
+        # GKI: the Android common kernel branch for this KMI, with the GKI
+        # defconfig. Vendor modules are built separately against the KMI.
+        step "fetch ACK" git clone --depth=1 \\
+          -b @KMI_BRANCH@ https://android.googlesource.com/kernel/common linux ;;
+    esac ;;
+  config)
+    [ -d linux ] || { echo "run '$0 fetch' first" >&2; exit 2; }
+    step "defconfig" make -C linux ARCH=$ARCH CROSS_COMPILE=$CROSS $DEFCONFIG
+    step "flags" sh -c 'cd linux && cat ../config-fragment.txt >> .config && yes "" | make ARCH=$ARCH CROSS_COMPILE=$CROSS oldconfig' ;;
+  build)
+    [ -d linux ] || { echo "run '$0 fetch' first" >&2; exit 2; }
+    step "kernel" make -C linux -j$JOBS ARCH=$ARCH CROSS_COMPILE=$CROSS @TARGETS@
+    echo "kernel image: linux/arch/$ARCH/boot/" ;;
+  all)
+    "$0" fetch && "$0" config && "$0" build ;;
+  *)
+    echo "usage: $0 fetch|config|build|all" >&2; exit 2 ;;
+esac
+"""
+    for key, val in (
+        ("@JOBS@", plan["jobs"]),
+        ("@ARCH@", plan["arch"]),
+        ("@CROSS@", plan["cross_compile"]),
+        ("@DEFCONFIG@", plan["defconfig"]),
+        ("@SOURCE@", src),
+        ("@KMI_BRANCH@", plan.get("kmi_branch", "android-mainline")),
+        ("@TARGETS@", " ".join(plan["targets"])),
+    ):
+        build_sh = build_sh.replace(key, str(val))
+    with open(os.path.join(out, "build.sh"), "w") as f:
+        f.write(build_sh)
+    os.chmod(os.path.join(out, "build.sh"), 0o755)
+
+    with open(os.path.join(out, "config-fragment.txt"), "w") as f:
+        f.write(frag + "\n")
+
+    # The runtime half of the advanced settings: the same tune.sh a ROM project
+    # gets, so the kernel and the ROM agree about what gets written at boot.
+    scripts = ["build.sh"]
+    if advanced.get("settings"):
+        with open(os.path.join(out, "tune.sh"), "w") as f:
+            f.write(tune_script(advanced) + "\n")
+        os.chmod(os.path.join(out, "tune.sh"), 0o755)
+        scripts.append("tune.sh")
+
+    return {
+        "dir": out,
+        "entries": sorted(os.listdir(out)),
+        "scripts": scripts,
+        "fragment": "config-fragment.txt",
+        "steps": ["fetch", "config", "build"],
+        "retry": "each step retries 3 times",
     }
 
 
@@ -661,6 +1679,7 @@ def module_spec():
             "system/",
             "zygisk/",
             "webroot/",
+            "kpm/",
         ],
         "compat": {
             "magisk": "native",
@@ -670,7 +1689,8 @@ def module_spec():
         },
         "note": (
             "module.prop is the only required file; every upstream reads the "
-            "same keys (id, name, version, versionCode, author, description)."
+            "same keys (id, name, version, versionCode, author, description). "
+            "kpm/ entries load as Kernel Patch Modules on the kernel layer."
         ),
     }
 
@@ -679,6 +1699,11 @@ def module_ok(files):
     """Is `files` (an iterable of relative names) a loadable module?"""
     have = set(files)
     return "module.prop" in have
+
+
+def module_has_kpm(files):
+    """Does the archive carry KPM kernel-payload modules?"""
+    return any(n.startswith("kpm/") or n.endswith(".kpm") for n in files)
 
 
 def module_props(text):

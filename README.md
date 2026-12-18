@@ -13,7 +13,7 @@ $ ./scripts/test.sh
 passed 134, failed 0
 
 $ COMPILE=1 ./scripts/test.sh        # + real compile, + real APK build
-passed 136, failed 0
+passed 148, failed 0
 ```
 
 ## Get the app
@@ -92,8 +92,14 @@ the three upstreams, adaptive vector launcher icon (no binary assets).
 | **Apps** | Root grants with uid, SELinux context, capabilities, revoke |
 | **Per-app** | Every app in one row: root, hidden, a computed verdict (`protected` only when hiding is actually enforceable), and one-tap **Protect** (maximum profile + deny) |
 | **Boot image** | Import a `boot.img`, inspect header v0–v4, see the plan, patch to a new file, verify. Never overwrites the input |
-| **Hiding** | One checklist over 6 vectors, 4 profiles, denylist add/allow (picked from installed apps), and an honest "not enforcing" when there are no targets |
+| **Hiding** | One checklist over 10 vectors, 12 profiles (one per ecosystem tool: MagiskHide, Zygisk, Shamiko, APatch, SUSFS), denylist add/allow (picked from installed apps), and an honest "not enforcing" when there are no targets |
 | **Identity** | What this device leaks: an 8-vector audit with unmeasured vectors reported as such, and personas that are recorded intent (never claimed as enforced) |
+| **Integrity** | Play Integrity levels, the Google-targeted prop values, bootloader tells |
+| **Gaming** | Performance profiles for games |
+| **Game Mode** | One tap applies all gaming optimizations at once |
+| **Builder** | Custom ROM maker and kernel maker: reads this device (props, kernel release, arch), picks a base/source, generates the build project with a retrying `build.sh`. GSI and GKI are offered too — explicitly labelled as the generic routes, not custom ones |
+| **Clock** | CPU governor and frequency |
+| **Tweaks** | Kernel/sysctl knobs |
 | **Superkey** | Sign a body, verify it, watch a changed body get rejected, rotate the per-boot key |
 | **Activity** | Audit trail of every state change, filterable, newest first |
 | **Settings** | Enable/disable individual layers, manage repositories, migrate from Magisk/KernelSU/APatch |
@@ -140,6 +146,28 @@ Full Magisk-compatible lifecycle, not a stub:
 ./userspace/kernistd/kernistd.py --root /tmp/st hide profile strict
 ./userspace/kernistd/kernistd.py --root /tmp/st ecosystem
 
+# root presets, per-app kernel flags, and the ecosystem tooling map
+./userspace/kernistd/kernistd.py --root /tmp/st root status
+./userspace/kernistd/kernistd.py --root /tmp/st root set minimal
+./userspace/kernistd/kernistd.py --root /tmp/st root kernel hide_modules umount
+./userspace/kernistd/kernistd.py --root /tmp/st toolkit
+
+# custom ROM maker / kernel maker: device snapshot, plan, then a build project
+./userspace/kernistd/kernistd.py --root /tmp/st rom device
+./userspace/kernistd/kernistd.py --root /tmp/st rom plan gaming
+./userspace/kernistd/kernistd.py --root /tmp/st rom build gaming --out /tmp/rom
+./userspace/kernistd/kernistd.py --root /tmp/st kernel-build sources
+./userspace/kernistd/kernistd.py --root /tmp/st kernel-build build android-common --out /tmp/kernel
+
+# advanced settings: CPU/GPU governors + clocks, I/O, zram, TCP, clock exposure.
+# --set is repeatable and validated; the project gets a guarded tune.sh and the
+# kernel fragment gets the CONFIG_ symbols the chosen values need.
+./userspace/kernistd/kernistd.py --root /tmp/st rom advanced
+./userspace/kernistd/kernistd.py --root /tmp/st rom build gaming \
+      --set cpu_governor=performance --set gpu_max_mhz=900 --out /tmp/rom
+./userspace/kernistd/kernistd.py --root /tmp/st kernel-build build gki \
+      --set tcp_congestion=bbr --set expose_clocks=on --out /tmp/kernel
+
 # module ecosystem
 ./userspace/kernistd/kernistd.py --root /tmp/st init
 ./userspace/kernistd/kernistd.py --root /tmp/st repo add alt \
@@ -161,7 +189,7 @@ docs/      design.md · decisions.md (ADRs) · scope.md · merging.md
 patch/     boot image inspector/patcher + layer detection (runs on a PC)
 userspace/ kernistd reference daemon + store.py + supervisor.py (the merge)
 kernel/    ABI contract (kernist.h) + per-layer build notes
-manager/   Kotlin/Compose app: drawer + bottom nav, 10 screens, adaptive icon,
+manager/   Kotlin/Compose app: drawer + bottom nav, 19 screens, adaptive icon,
            boot-image engine (BootImage.kt) + superkey/hiding engine (Secure.kt)
 dist/      build output (gitignored) - the signed debug APK lives here
 modules/   converter from Magisk/KernelSU/APatch modules

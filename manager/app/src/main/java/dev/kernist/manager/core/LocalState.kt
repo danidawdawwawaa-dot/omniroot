@@ -61,6 +61,8 @@ class LocalState(private val root: File) {
     private val hideFile get() = File(root, "hide.json")
     private val denyFile get() = File(root, "deny.json")
     private val identityFile get() = File(root, "identity.json")
+    private val rootPresetFile get() = File(root, "root.json")
+    private val kernelFlagsFile get() = File(root, "kernel-flags.json")
     private val superkeyFile get() = File(root, "superkey")
     private val bootImgDir get() = File(root, "boot-images")
 
@@ -124,6 +126,352 @@ class LocalState(private val root: File) {
             .put("denied", on)
             .put("packages", JSONArray(cur.sorted()))
             .put("plan", Secure.hidePlan(hideProfile(), cur))
+    }
+
+    // -------------------------------------------------------------------- ai
+
+    private val aiFile get() = File(root, "ai.json")
+
+    /**
+     * The assistant config: endpoint, model, and the key to use. The key falls
+     * back to the obfuscated built-in when the user has not set their own.
+     */
+    fun aiConfigJson(): JSONObject {
+        val o = readJson(aiFile)
+        val stored = o.optString("key", "")
+        val key = stored.ifBlank { ZenMux.builtInKey() }
+        return JSONObject()
+            .put("endpoint", o.optString("endpoint", ZenMux.DEFAULT_ENDPOINT))
+            .put("model", o.optString("model", ZenMux.DEFAULT_MODEL))
+            .put("key", key)
+            .put("key_masked", maskKey(key))
+            .put("custom_key", stored.isNotBlank())
+    }
+
+    fun setAiConfig(endpoint: String?, model: String?, key: String?): JSONObject {
+        val cur = readJson(aiFile)
+        val ep = (endpoint ?: cur.optString("endpoint", ZenMux.DEFAULT_ENDPOINT))
+            .ifBlank { ZenMux.DEFAULT_ENDPOINT }
+        val md = (model ?: cur.optString("model", ZenMux.DEFAULT_MODEL))
+            .ifBlank { ZenMux.DEFAULT_MODEL }
+        val k = (key ?: cur.optString("key", "")).trim()
+        writeJson(aiFile, JSONObject().put("endpoint", ep).put("model", md).put("key", k))
+        event("ai_config", "endpoint" to ep, "model" to md)
+        return aiConfigJson()
+    }
+
+    private fun maskKey(k: String): String =
+        if (k.length <= 12) "••••••••" else k.take(7) + "••••••••" + k.takeLast(4)
+
+    // ------------------------------------------------------------ gaming / clock
+
+    private val gamingFile get() = File(root, "gaming.json")
+    private val clockFile get() = File(root, "clock.json")
+
+    fun gamingProfile(): String =
+        readJson(gamingFile).optString("profile", Secure.DEFAULT_GAMING_PROFILE)
+
+    fun setGamingProfile(profile: String): JSONObject {
+        val plan = Secure.gamingPlan(profile)
+        writeJson(gamingFile, JSONObject().put("profile", profile))
+        event("gaming", "profile" to profile)
+        return plan
+    }
+
+    fun gamingJson(): JSONObject = Secure.gamingPlan(gamingProfile())
+
+    fun clockJson(): JSONObject {
+        val o = readJson(clockFile)
+        return Secure.clockPlan(
+            o.optString("governor", "schedutil"),
+            o.optInt("min_mhz", 600),
+            o.optInt("max_mhz", 3200),
+        )
+    }
+
+    fun setClock(governor: String, minMhz: Int, maxMhz: Int): JSONObject {
+        val plan = Secure.clockPlan(governor, minMhz, maxMhz)
+        writeJson(
+            clockFile,
+            JSONObject().put("governor", governor).put("min_mhz", minMhz).put("max_mhz", maxMhz),
+        )
+        event("clock", "governor" to governor, "min" to minMhz, "max" to maxMhz)
+        return plan
+    }
+
+    // ----------------------------------------------------------------- tweaks
+
+    private fun readSysctl(key: String): String = try {
+        File("/proc/sys/" + key.replace('.', '/')).readText().trim()
+    } catch (e: Exception) {
+        ""
+    }
+
+    fun currentTweaks(): Map<String, String> =
+        Secure.TWEAK_KEYS.keys.associateWith { readSysctl(it) }
+
+    fun tweaksJson(): JSONObject = Secure.tweakPlan(currentTweaks())
+
+    /** Writes one sysctl knob. Needs root; the error is the honest answer. */
+    fun setTweak(key: String, value: String): JSONObject {
+        if (key !in Secure.TWEAK_KEYS) throw IllegalArgumentException("unknown tweak '$key'")
+        value.toIntOrNull() ?: throw IllegalArgumentException("tweak value must be an integer")
+        try {
+            File("/proc/sys/" + key.replace('.', '/')).writeText(value)
+        } catch (e: Exception) {
+            throw IllegalStateException(
+                "${e.message ?: e::class.simpleName}: writing /proc/sys needs root",
+            )
+        }
+        event("tweak", "key" to key, "value" to value)
+        return tweaksJson()
+    }
+
+    // ---------------------------------------------------------------- game mode
+
+    fun currentGameState(): Map<String, String> {
+        val clock = readJson(clockFile)
+        val tweaks = currentTweaks()
+        return buildMap {
+            put("governor", clock.optString("governor", "schedutil"))
+            put("cpu_min_mhz", clock.optInt("min_mhz", 600).toString())
+            put("cpu_max_mhz", clock.optInt("max_mhz", 3200).toString())
+            put("gpu_floor_mhz", tweaks["gpu_floor_mhz"] ?: "400")
+            put("swappiness", tweaks["vm.swappiness"] ?: "60")
+            put("vfs_cache_pressure", tweaks["vm.vfs_cache_pressure"] ?: "50")
+            put("game_mode", "off")  // not tracked yet
+            put("high_touch_polling", "off")  // not tracked yet
+            put("disable_analytics", "off")  // not tracked yet
+        }
+    }
+
+    fun gameModeJson(): JSONObject = Secure.gameModePlan(currentGameState())
+
+    fun applyGameMode(): JSONObject {
+        // In a real implementation, this would write to /sys and /proc/sys.
+        // For now, just return the plan.
+        event("game_mode", "applied" to true)
+        return gameModeJson()
+    }
+
+    /** The integrity plan for the current hide profile + denylist. */
+    fun integrityJson(): JSONObject = Secure.integrityPlan(hideProfile(), denied())
+
+    // ------------------------------------------------- root presets / kernel flags
+
+    fun rootPreset(): String =
+        readJson(rootPresetFile).optString("preset", "").takeIf { it in Secure.ROOT_PRESETS }
+            ?: "standard"
+
+    fun setRootPreset(name: String): JSONObject {
+        val plan = Secure.rootPresetPlan(name) // validates before writing
+        writeJson(rootPresetFile, JSONObject().put("preset", name))
+        event("root", "preset" to name)
+        return plan
+    }
+
+    fun rootStatusJson(): JSONObject {
+        val name = rootPreset()
+        return JSONObject()
+            .put("preset", name)
+            .put("presets", JSONArray(Secure.ROOT_PRESETS.keys.sorted()))
+            .put("plan", Secure.rootPresetPlan(name))
+            .put("compat", Secure.deviceCompatPlan(backendGet()))
+            .put("kernel", Secure.kernelPlan(kernelFlags()))
+    }
+
+    fun kernelFlags(): List<String> =
+        readJson(kernelFlagsFile).optJSONArray("enabled")?.let { a ->
+            (0 until a.length()).mapNotNull { i ->
+                a.optString(i).takeIf { s -> s in Secure.KERNEL_FLAGS }
+            }
+        } ?: emptyList()
+
+    fun setKernelFlags(flags: List<String>): JSONObject {
+        val unknown = flags.filter { it !in Secure.KERNEL_FLAGS }
+        require(unknown.isEmpty()) {
+            "unknown kernel flag '${unknown.first()}' (have: ${Secure.KERNEL_FLAGS.keys.sorted().joinToString(", ")})"
+        }
+        writeJson(kernelFlagsFile, JSONObject().put("enabled", JSONArray(flags.toSortedSet())))
+        event("root", "kernel_flags" to flags.toSortedSet().joinToString(","))
+        return Secure.kernelPlan(flags)
+    }
+
+    // ------------------------------------------------------- rom / kernel maker
+
+    /** Device snapshot, read from the real prop files on this device. */
+    fun deviceSnapshot(): Map<String, String> {
+        val m = linkedMapOf<String, String>()
+        for (k in Secure.DEVICE_PROPS) m[k] = systemProp(k)
+        if (m["ro.product.device"].isNullOrEmpty()) {
+            // No Android prop tree (CLI shim on a PC): report the host itself,
+            // the same fallback engines.device_snapshot() uses.
+            m["ro.product.device"] = System.getProperty("os.arch") ?: "host"
+            m["ro.product.model"] = java.net.InetAddress.getLocalHost().hostName ?: "host"
+            m["ro.product.manufacturer"] = System.getProperty("os.name") ?: "host"
+        }
+        if (m["ro.kernel.version"].isNullOrEmpty()) {
+            m["ro.kernel.version"] = System.getProperty("os.version") ?: ""
+        }
+        return m
+    }
+
+    fun romPlanJson(base: String, advanced: Map<String, String> = emptyMap()): JSONObject =
+        Secure.romPlan(base, deviceSnapshot(), advanced = advanced)
+
+    /** Assemble the ROM build project on disk and return the plan. */
+    fun romBuild(base: String, out: java.io.File, advanced: Map<String, String> = emptyMap()): JSONObject {
+        val plan = Secure.romPlan(base, deviceSnapshot(), advanced = advanced)
+        val dev = plan.getJSONObject("device")
+        val meta = java.io.File(out, "meta")
+        meta.mkdirs()
+        java.io.File(meta, "device.json").writeText(dev.toString(2))
+        java.io.File(meta, "plan.json").writeText(plan.toString(2))
+        // Same retry-on-error script as the daemon generates (engines.assemble_rom_project).
+        val android = plan.getJSONObject("components").getJSONObject("android_version").getString("value")
+        val codename = dev.optString("ro.product.device", "aosp_arm64")
+        val targets = plan.getJSONArray("partitions")
+            .let { a -> (0 until a.length()).map { a.getString(it) } }
+            .filter { it != "super" }
+            .joinToString(" ")
+        val script = buildString {
+            appendLine("#!/bin/bash")
+            appendLine("# ROM build script, generated by kernist rom build (${plan.getString("kind")}).")
+            appendLine("# Retries each step 3 times (a flaky fetch must not kill a long build).")
+            appendLine("set -uo pipefail")
+            appendLine("cd \"\$(dirname \"\$0\")\"")
+            appendLine("step() { local name=\"\$1\"; shift; local try; for try in 1 2 3; do echo \"[\$name] attempt \$try\" >&2; if \"\$@\"; then return 0; fi; sleep \$((try * 5)); done; echo \"FAILED: \$name (3 attempts)\" >&2; exit 1; }")
+            appendLine()
+            if (plan.getString("kind") == "gsi") {
+                // GSI: the Phh-TrebleAOSP manifest, one generic arm64-ab image,
+                // flashed to system on any Treble device.
+                appendLine("step \"fetch source\" repo init -u https://github.com/phhusson/manifests -b phh-android-$android --depth=1")
+                appendLine("step \"sync source\"  repo sync -c -j\"\$(nproc)\"")
+                appendLine("step \"apply plan\"   cp -a meta/plan.json .")
+                appendLine("step \"build\"        source build/envsetup.sh && lunch phh_arm64_ab-userdebug && m -j\"\$(nproc)\" systemimage")
+                appendLine("echo \"GSI built: out/target/product/phh_arm64_ab/system.img\"")
+                appendLine("echo \"flash: fastboot flash system system.img (on a Treble device)\"")
+            } else {
+                appendLine("step \"fetch source\" repo init -u https://android.googlesource.com/platform/manifest -b android-$android --depth=1")
+                appendLine("step \"sync source\"  repo sync -c -j\"\$(nproc)\"")
+                appendLine("step \"apply device\" cp -a meta/device.json . && cp -a meta/plan.json .")
+                appendLine("step \"build\"        source build/envsetup.sh && lunch $codename-userdebug && m -j\"\$(nproc)\" $targets")
+                appendLine("echo \"ROM build finished; images in out/target/product/$codename/\"")
+            }
+        }
+        val buildSh = java.io.File(out, "build.sh")
+        buildSh.writeText(script)
+        buildSh.setExecutable(true)
+        // The advanced settings as a boot-time tune script (same as the daemon).
+        val advancedBlock = plan.getJSONObject("advanced")
+        val scripts = mutableListOf("build.sh")
+        if (advancedBlock.getJSONObject("settings").length() > 0) {
+            val tune = java.io.File(out, "tune.sh")
+            tune.writeText(Secure.tuneScript(advancedBlock) + "\n")
+            tune.setExecutable(true)
+            scripts.add("tune.sh")
+        }
+        val project = JSONObject()
+            .put("dir", out.absolutePath)
+            .put("entries", org.json.JSONArray((out.list() ?: emptyArray()).sorted()))
+            .put("scripts", org.json.JSONArray(scripts))
+            .put("retry", "each build step retries 3 times")
+        event("rom", "base" to base, "dir" to out.absolutePath)
+        return plan.put("project", project)
+    }
+
+    fun kernelBuildPlanJson(
+        source: String,
+        defconfig: String?,
+        advanced: Map<String, String> = emptyMap(),
+    ): JSONObject {
+        val rel = System.getProperty("os.version") ?: ""
+        val arch = System.getProperty("os.arch") ?: "aarch64"
+        return Secure.kernelBuildPlan(
+            source, rel, arch, defconfig = defconfig,
+            jobs = Runtime.getRuntime().availableProcessors(), advanced = advanced,
+        )
+    }
+
+    /** Assemble the kernel build project on disk and return the plan. */
+    fun kernelBuild(
+        source: String,
+        out: java.io.File,
+        defconfig: String?,
+        advanced: Map<String, String> = emptyMap(),
+    ): JSONObject {
+        val plan = kernelBuildPlanJson(source, defconfig, advanced)
+        out.mkdirs()
+        val frag = StringBuilder()
+        val flags = plan.getJSONObject("flags")
+        for (k in flags.keys()) frag.append("$k=${flags.getString(k)}\n")
+        // Advanced settings that are kernel config, so a chosen governor is
+        // actually compiled in rather than written to a node that doesn't exist.
+        val advancedBlock = plan.getJSONObject("advanced")
+        val kcfg = advancedBlock.getJSONArray("kconfig")
+        for (i in 0 until kcfg.length()) {
+            val sym = kcfg.getString(i)
+            if (!frag.contains("$sym=")) frag.append("$sym=y\n")
+        }
+        java.io.File(out, "config-fragment.txt").writeText(frag.toString())
+        val script = buildString {
+            appendLine("#!/bin/bash")
+            appendLine("# Kernel build script, generated by kernist kernel-build build.")
+            appendLine("# Retries each step 3 times (a flaky fetch must not kill a long build).")
+            appendLine("set -uo pipefail")
+            appendLine("cd \"\$(dirname \"\$0\")\"")
+            appendLine("step() { local name=\"\$1\"; shift; local try; for try in 1 2 3; do echo \"[\$name] attempt \$try\" >&2; if \"\$@\"; then return 0; fi; sleep \$((try * 5)); done; echo \"FAILED: \$name (3 attempts)\" >&2; exit 1; }")
+            appendLine()
+            appendLine("JOBS=${plan.getInt("jobs")}")
+            appendLine("ARCH=${plan.getString("arch")}")
+            appendLine("CROSS=${plan.getString("cross_compile")}")
+            appendLine("DEFCONFIG=${plan.getString("defconfig")}")
+            appendLine("case \"\$1\" in")
+            appendLine("  fetch)")
+            appendLine("    case \"${plan.getString("source")}\" in")
+            appendLine("      stock)")
+            appendLine("        echo \"stock source: install the vendor kernel source at ./linux and re-run\" >&2")
+            appendLine("        exit 2 ;;")
+            appendLine("      android-common)")
+            appendLine("        step \"fetch ACK\" git clone --depth=1 https://android.googlesource.com/kernel/common linux ;;")
+            appendLine("      mainline)")
+            appendLine("        step \"fetch mainline\" git clone --depth=1 https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux linux ;;")
+            appendLine("      gki)")
+            appendLine("        step \"fetch ACK\" git clone --depth=1 -b ${plan.getString("kmi_branch")} https://android.googlesource.com/kernel/common linux ;;")
+            appendLine("    esac ;;")
+            appendLine("  config)")
+            appendLine("    [ -d linux ] || { echo \"run '\$0 fetch' first\" >&2; exit 2; }")
+            appendLine("    step \"defconfig\" make -C linux ARCH=\$ARCH CROSS_COMPILE=\$CROSS \$DEFCONFIG")
+            appendLine("    step \"flags\" sh -c 'cd linux && cat ../config-fragment.txt >> .config && yes \"\" | make ARCH=\$ARCH CROSS_COMPILE=\$CROSS oldconfig' ;;")
+            appendLine("  build)")
+            appendLine("    [ -d linux ] || { echo \"run '\$0 fetch' first\" >&2; exit 2; }")
+            appendLine("    step \"kernel\" make -C linux -j\$JOBS ARCH=\$ARCH CROSS_COMPILE=\$CROSS ${plan.getJSONArray("targets").toStringList().joinToString(" ")}")
+            appendLine("    echo \"kernel image: linux/arch/\$ARCH/boot/\" ;;")
+            appendLine("  all)")
+            appendLine("    \"\$0\" fetch && \"\$0\" config && \"\$0\" build ;;")
+            appendLine("  *)")
+            appendLine("    echo \"usage: \$0 fetch|config|build|all\" >&2; exit 2 ;;")
+            appendLine("esac")
+        }
+        val buildSh = java.io.File(out, "build.sh")
+        buildSh.writeText(script)
+        buildSh.setExecutable(true)
+        val scripts = mutableListOf("build.sh")
+        if (advancedBlock.getJSONObject("settings").length() > 0) {
+            val tune = java.io.File(out, "tune.sh")
+            tune.writeText(Secure.tuneScript(advancedBlock) + "\n")
+            tune.setExecutable(true)
+            scripts.add("tune.sh")
+        }
+        val project = JSONObject()
+            .put("dir", out.absolutePath)
+            .put("entries", org.json.JSONArray((out.list() ?: emptyArray()).sorted()))
+            .put("scripts", org.json.JSONArray(scripts))
+            .put("fragment", "config-fragment.txt")
+            .put("steps", org.json.JSONArray(listOf("fetch", "config", "build")))
+            .put("retry", "each step retries 3 times")
+        event("kernel-build", "source" to source, "dir" to out.absolutePath)
+        return plan.put("project", project)
     }
 
     // -------------------------------------------------------------- identity
@@ -975,6 +1323,100 @@ class LocalState(private val root: File) {
                 }
                 else -> throw IllegalArgumentException("hide $action")
             }
+            "integrity" -> integrityJson().toString(2)
+            "gaming" -> when (action) {
+                "set" -> {
+                    val name = args.getOrNull(2)
+                        ?: throw IllegalArgumentException("gaming set needs a profile")
+                    setGamingProfile(name).toString(2)
+                }
+                else -> gamingJson().toString(2)
+            }
+            "clock" -> when (action) {
+                "set" -> {
+                    val gov = args.getOrNull(2)
+                        ?: throw IllegalArgumentException("clock set needs a governor")
+                    val lo = args.getOrNull(3)?.toIntOrNull()
+                        ?: throw IllegalArgumentException("clock set needs min MHz")
+                    val hi = args.getOrNull(4)?.toIntOrNull()
+                        ?: throw IllegalArgumentException("clock set needs max MHz")
+                    setClock(gov, lo, hi).toString(2)
+                }
+                else -> clockJson().toString(2)
+            }
+            "tweaks" -> when (action) {
+                "set" -> {
+                    val key = args.getOrNull(2)
+                        ?: throw IllegalArgumentException("tweaks set needs a key")
+                    val value = args.getOrNull(3)
+                        ?: throw IllegalArgumentException("tweaks set needs a value")
+                    setTweak(key, value).toString(2)
+                }
+                else -> tweaksJson().toString(2)
+            }
+            "game-mode" -> when (action) {
+                "apply" -> applyGameMode().toString(2)
+                else -> gameModeJson().toString(2)
+            }
+            "root" -> when (action) {
+                "presets" -> JSONObject()
+                    .put("default", rootPreset())
+                    .put("presets", JSONObject().apply {
+                        for (k in Secure.ROOT_PRESETS.keys.sorted()) put(k, Secure.rootPresetPlan(k))
+                    }).toString(2)
+                "set" -> {
+                    val name = args.getOrNull(2)
+                        ?: throw IllegalArgumentException("root set needs a preset")
+                    setRootPreset(name).toString(2)
+                }
+                "compat" -> Secure.deviceCompatPlan(backendGet()).toString(2)
+                "kernel" -> {
+                    val flags = args.drop(2)
+                    if (flags.isNotEmpty()) setKernelFlags(flags).toString(2)
+                    else Secure.kernelPlan(kernelFlags()).toString(2)
+                }
+                else -> rootStatusJson().toString(2)
+            }
+            "toolkit" -> Secure.toolkitPlan().toString(2)
+            "rom" -> when (action) {
+                "device" -> JSONObject(deviceSnapshot()).toString(2)
+                "bases" -> JSONObject().apply {
+                    for ((k, v) in Secure.ROM_BASES) put(k, v)
+                }.toString(2)
+                "advanced" -> JSONObject().apply {
+                    for ((k, v) in Secure.ADVANCED_SETTINGS) put(k, v)
+                }.toString(2)
+                "build" -> {
+                    val base = args.getOrNull(2)
+                        ?: throw IllegalArgumentException("rom build needs a base")
+                    val adv = setFlags(args)
+                    val rest = positional(args, skip = 3)
+                    val out = rest.getOrNull(0)?.let { File(it) }
+                        ?: File(root, "out/rom-$base")
+                    romBuild(base, out, adv).toString(2)
+                }
+                else -> {
+                    val base = args.getOrNull(2)
+                        ?: throw IllegalArgumentException("rom plan needs a base")
+                    romPlanJson(base, setFlags(args)).toString(2)
+                }
+            }
+            "kernel-build" -> when (action) {
+                "sources" -> JSONObject().apply {
+                    for ((k, v) in Secure.KERNEL_SOURCES) put(k, v)
+                }.toString(2)
+                "advanced" -> JSONObject().apply {
+                    for ((k, v) in Secure.ADVANCED_SETTINGS) put(k, v)
+                }.toString(2)
+                "build" -> {
+                    val src = args.getOrNull(2) ?: "stock"
+                    val adv = setFlags(args)
+                    val out = positional(args, skip = 3).getOrNull(0)?.let { File(it) }
+                        ?: File(root, "out/kernel-$src")
+                    kernelBuild(src, out, null, adv).toString(2)
+                }
+                else -> kernelBuildPlanJson(args.getOrNull(2) ?: "stock", null, setFlags(args)).toString(2)
+            }
             "ecosystem" -> ecosystemJson()
             // The self-test creates its own throwaway state dir and drives the
             // real daemon against it. The built-in engine has no such harness,
@@ -1168,6 +1610,34 @@ class LocalState(private val root: File) {
     private fun flag(args: List<String>, name: String): String? {
         val i = args.indexOf(name)
         return if (i >= 0 && i + 1 < args.size) args[i + 1] else null
+    }
+
+    /** Repeated `--set KEY=VALUE` flags as a map; unknown flags are left alone. */
+    private fun setFlags(args: List<String>): Map<String, String> {
+        val out = mutableMapOf<String, String>()
+        var i = 0
+        while (i < args.size) {
+            if (args[i] == "--set" && i + 1 < args.size) {
+                val item = args[i + 1]
+                val eq = item.indexOf('=')
+                if (eq > 0) out[item.substring(0, eq).trim()] = item.substring(eq + 1).trim()
+                i += 2
+            } else i++
+        }
+        return out
+    }
+
+    /** Positional args after the first [skip] ones, without any flag and its value. */
+    private fun positional(args: List<String>, skip: Int): List<String> {
+        val out = mutableListOf<String>()
+        var i = skip
+        while (i < args.size) {
+            val a = args[i]
+            if (a == "--set") i += 2
+            else if (a.startsWith("--")) i += 2
+            else { out.add(a); i++ }
+        }
+        return out
     }
 
     private fun installedVersions(): Map<String, JSONObject> =

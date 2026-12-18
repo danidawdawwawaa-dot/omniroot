@@ -539,6 +539,7 @@ want = [
     "Ldev/kernist/manager/KernistClient;",
     "Ldev/kernist/manager/MainActivity;",
     "Ldev/kernist/manager/ui/PowerScreensKt;",
+    "Ldev/kernist/manager/ui/RomBuilderScreenKt;",
 ]
 have = set()
 with tempfile.TemporaryDirectory() as td, zipfile.ZipFile(sys.argv[1]) as z:

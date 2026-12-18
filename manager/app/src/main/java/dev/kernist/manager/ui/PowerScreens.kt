@@ -333,6 +333,28 @@ fun HidingScreen(
 
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionHeader("Google bypass")
+                Text(
+                    "What Google Play Services and Play Integrity actually read before " +
+                        "deciding a device is rooted. The google profile hides all six " +
+                        "vectors and targets these exact property values.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                for ((prop, value) in Secure.GOOGLE_CHECKS) {
+                    DetailRow(prop, value, mono = true)
+                }
+                Text(
+                    "su paths and manager packages are hidden through the denylist " +
+                        "vectors, not props — deny the apps Google checks.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 SectionHeader("What is actually covered")
                 for ((name, covered) in vectors) {
                     Row(

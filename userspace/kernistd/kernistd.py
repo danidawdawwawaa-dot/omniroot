@@ -42,6 +42,69 @@ import engines  # noqa: E402  (one layer: superkey, hiding, ecosystem)
 
 DEFAULT_ROOT = os.environ.get("KERNIST_STATE", "/data/adb/kernist")
 
+
+def _daemon(args):
+    """Long-running supervisor mode: `kernistd --daemon [--early-boot]`.
+
+    This is what the boot hook and the module's service.sh start. Its job is
+    narrow and honest: keep the three upstream daemons up (supervisor.py) and
+    record what really happened in <root>/logs/daemon.log. It does not serve a
+    socket: the manager invokes the CLI, and this process exists so the stack
+    is up and observable in /proc (supervisor.running() scans for it too).
+
+    --early-boot only labels the log: the same loop runs before or after zygote.
+    """
+    import signal
+
+    root = args.root
+    logs = os.path.join(root, "logs")
+    os.makedirs(logs, exist_ok=True)
+    log_path = os.path.join(logs, "daemon.log")
+    pid_path = os.path.join(root, "kernistd.pid")
+    stop = {"now": False}
+
+    def _stop(signum, frame):
+        stop["now"] = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    def log(msg):
+        with open(log_path, "a") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+
+    with open(pid_path, "w") as f:
+        f.write("%d\n" % os.getpid())
+    log(
+        "daemon start (pid %d, early_boot=%s, root=%s)"
+        % (os.getpid(), args.early_boot, root)
+    )
+
+    last = {}
+    try:
+        while not stop["now"]:
+            for res in supervisor.start_all(root=root):
+                state = (res["started"], res["why"])
+                if last.get(res["layer"]) != state:
+                    log(
+                        "layer %s: started=%s (%s)"
+                        % (res["layer"], res["started"], res["why"])
+                    )
+                    last[res["layer"]] = state
+            # Sleep in short slices so SIGTERM is honoured promptly.
+            for _ in range(60):
+                if stop["now"]:
+                    break
+                time.sleep(1)
+    finally:
+        log("daemon stop")
+        try:
+            os.unlink(pid_path)
+        except OSError:
+            pass
+    return 0
+
+
 BACKENDS = ("app_profile", "kernelpatch", "userspace")
 
 # Module contract adopted from Magisk: these files are the interface.
@@ -309,6 +372,47 @@ class State:
             "plan": engines.hide_plan(profile, self.denied()),
         }
 
+    # -------------------------------------------------------- gaming / clock
+
+    def gaming_profile(self):
+        try:
+            with open(self.p("gaming.json")) as f:
+                prof = json.load(f).get("profile")
+            if prof in engines.GAMING_PROFILES:
+                return prof
+        except (OSError, ValueError):
+            pass
+        return engines.DEFAULT_GAMING_PROFILE
+
+    def set_gaming_profile(self, profile):
+        if profile not in engines.GAMING_PROFILES:
+            raise ValueError(
+                "unknown gaming profile %r (have: %s)"
+                % (profile, ", ".join(sorted(engines.GAMING_PROFILES)))
+            )
+        self._write_json("gaming.json", {"profile": profile})
+        return engines.gaming_plan(profile)
+
+    def clock_plan(self):
+        try:
+            with open(self.p("clock.json")) as f:
+                o = json.load(f)
+        except (OSError, ValueError):
+            o = {}
+        return engines.clock_plan(
+            o.get("governor", "schedutil"),
+            int(o.get("min_mhz", 600)),
+            int(o.get("max_mhz", 3200)),
+        )
+
+    def set_clock(self, governor, min_mhz, max_mhz):
+        plan = engines.clock_plan(governor, min_mhz, max_mhz)  # validates first
+        self._write_json(
+            "clock.json",
+            {"governor": governor, "min_mhz": min_mhz, "max_mhz": max_mhz},
+        )
+        return plan
+
     # ------------------------------------------------------------- identity
     #
     # `hide` says what to suppress for a given app. `identity` is the other
@@ -359,6 +463,70 @@ class State:
             "packages": sorted(cur),
             "plan": engines.hide_plan(self.hide_profile(), cur),
         }
+
+    # ---- root presets / per-app kernel flags
+
+    def root_preset(self):
+        try:
+            with open(self.p("root.json")) as f:
+                name = json.load(f).get("preset")
+            if name in engines.ROOT_PRESETS:
+                return name
+        except (OSError, ValueError):
+            pass
+        return "standard"
+
+    def set_root_preset(self, name):
+        plan = engines.root_preset_plan(name)  # raises on unknown
+        self._write_json("root.json", {"preset": name})
+        return plan
+
+    def root_status(self):
+        name = self.root_preset()
+        return {
+            "preset": name,
+            "presets": sorted(engines.ROOT_PRESETS),
+            "plan": engines.root_preset_plan(name),
+            "compat": engines.device_compat_plan(self.backend_get()),
+            "kernel": engines.kernel_plan(self.kernel_flags()),
+        }
+
+    def kernel_flags(self):
+        try:
+            with open(self.p("kernel-flags.json")) as f:
+                return [
+                    x
+                    for x in json.load(f).get("enabled", [])
+                    if x in engines.KERNEL_FLAGS
+                ]
+        except (OSError, ValueError):
+            return []
+
+    def set_kernel_flags(self, flags):
+        unknown = [f for f in flags if f not in engines.KERNEL_FLAGS]
+        if unknown:
+            raise ValueError(
+                "unknown kernel flag %r (have: %s)"
+                % (unknown[0], ", ".join(sorted(engines.KERNEL_FLAGS)))
+            )
+        self._write_json("kernel-flags.json", {"enabled": sorted(set(flags))})
+        return engines.kernel_plan(flags)
+
+    # ---- rom / kernel builder
+
+    def rom_build(self, base="stock", out=None, advanced=None):
+        """Assemble a ROM build project on disk and return its plan."""
+        plan = engines.rom_plan(base, {"advanced": advanced or {}})
+        plan["project"] = engines.assemble_rom_project(plan, out)
+        return plan
+
+    def kernel_build(self, source="stock", out=None, defconfig=None, advanced=None):
+        """Assemble a kernel build project on disk and return its plan."""
+        plan = engines.kernel_build_plan(
+            source, defconfig=defconfig, flags={"advanced": advanced or {}}
+        )
+        plan["project"] = engines.assemble_kernel_project(plan, out)
+        return plan
 
     def _write_json(self, name, obj):
         tmp = self.p(name) + ".tmp"
@@ -1003,7 +1171,16 @@ def main(argv=None):
     ap.add_argument(
         "--root", default=DEFAULT_ROOT, help="state dir (default %(default)s)"
     )
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    # The boot hook (patch/kernist-patch.py, BootImage.kt) runs exactly this.
+    # It must exist, or the hook fails silently into early.log every boot.
+    ap.add_argument("--daemon", action="store_true", help="run the supervisor loop")
+    ap.add_argument(
+        "--early-boot",
+        dest="early_boot",
+        action="store_true",
+        help="with --daemon: label the log entry as pre-zygote",
+    )
+    sub = ap.add_subparsers(dest="cmd")
 
     sub.add_parser("init")
     sub.add_parser("grants")
@@ -1070,6 +1247,76 @@ def main(argv=None):
     hd.add_argument("action", choices=["status", "profile", "deny", "allow", "list"])
     hd.add_argument("arg", nargs="?")
 
+    it = sub.add_parser("integrity")
+    it.add_argument("action", nargs="?", default="status", choices=["status", "levels"])
+
+    gm = sub.add_parser("gaming")
+    gm.add_argument("action", nargs="?", default="status", choices=["status", "set"])
+    gm.add_argument("arg", nargs="?")
+
+    cl = sub.add_parser("clock")
+    cl.add_argument("action", nargs="?", default="status", choices=["status", "set"])
+    cl.add_argument("arg", nargs="?")
+    cl.add_argument("min_mhz", nargs="?", type=int)
+    cl.add_argument("max_mhz", nargs="?", type=int)
+
+    tw = sub.add_parser("tweaks")
+    tw.add_argument("action", nargs="?", default="status", choices=["status", "set"])
+    tw.add_argument("arg", nargs="?")
+    tw.add_argument("value", nargs="?")
+
+    gm = sub.add_parser("game-mode")
+    gm.add_argument("action", nargs="?", default="status", choices=["status", "apply"])
+
+    rt = sub.add_parser("root")
+    rt.add_argument(
+        "action",
+        nargs="?",
+        default="status",
+        choices=["status", "presets", "set", "compat", "kernel"],
+    )
+    rt.add_argument("arg", nargs="?")
+    rt.add_argument("flags", nargs="*")
+
+    sub.add_parser("toolkit")
+
+    rmb = sub.add_parser("rom")
+    rmb.add_argument(
+        "action",
+        nargs="?",
+        default="device",
+        choices=["device", "bases", "plan", "build", "advanced"],
+    )
+    rmb.add_argument("arg", nargs="?")
+    rmb.add_argument("--out", dest="out")
+    rmb.add_argument(
+        "--set",
+        dest="sets",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="advanced setting override, repeatable (see `rom advanced`)",
+    )
+
+    kbm = sub.add_parser("kernel-build")
+    kbm.add_argument(
+        "action",
+        nargs="?",
+        default="plan",
+        choices=["sources", "plan", "build", "advanced"],
+    )
+    kbm.add_argument("arg", nargs="?")
+    kbm.add_argument("--out", dest="out")
+    kbm.add_argument("--defconfig", dest="defconfig")
+    kbm.add_argument(
+        "--set",
+        dest="sets",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="advanced setting override, repeatable (see `kernel-build advanced`)",
+    )
+
     idp = sub.add_parser("identity")
     idp.add_argument(
         "action",
@@ -1084,6 +1331,12 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cmd == "selftest":
         return selftest()
+    if a.daemon:
+        # The boot hook runs `kernistd --daemon --early-boot`; keep this branch
+        # ahead of _run() so a daemon start never needs a subcommand.
+        return _daemon(a)
+    if a.cmd is None:
+        ap.error("a command is required (or use --daemon)")
 
     try:
         return _run(ap, a)
@@ -1091,6 +1344,17 @@ def main(argv=None):
         # The manager reads the exit code, so a refusal must not look like success.
         sys.stderr.write("error: %s\n" % e)
         return 2
+
+
+def _parse_sets(pairs, ap):
+    """Turn repeated --set KEY=VALUE flags into a dict, rejecting bad ones."""
+    out = {}
+    for item in pairs or []:
+        if "=" not in item:
+            ap.error("--set needs KEY=VALUE, got %r" % item)
+        k, v = item.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
 
 
 def _run(ap, a):
@@ -1278,6 +1542,55 @@ def _run(ap, a):
             print(json.dumps(st.deny(a.arg, False), indent=2))
         else:
             print(json.dumps(sorted(st.denied()), indent=2))
+    elif a.cmd == "integrity":
+        if a.action == "levels":
+            print(
+                json.dumps(
+                    {
+                        "levels": engines.INTEGRITY_LEVELS,
+                        "bootloader": engines.BOOTLOADER_CHECKS,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                json.dumps(
+                    engines.integrity_plan(st.hide_profile(), st.denied()), indent=2
+                )
+            )
+    elif a.cmd == "gaming":
+        if a.action == "set":
+            if not a.arg:
+                ap.error(
+                    "gaming set needs a profile: %s"
+                    % ", ".join(sorted(engines.GAMING_PROFILES))
+                )
+            print(json.dumps(st.set_gaming_profile(a.arg), indent=2))
+        else:
+            print(json.dumps(engines.gaming_plan(st.gaming_profile()), indent=2))
+    elif a.cmd == "clock":
+        if a.action == "set":
+            if not a.arg or a.min_mhz is None or a.max_mhz is None:
+                ap.error("clock set needs <governor> <min_mhz> <max_mhz>")
+            print(json.dumps(st.set_clock(a.arg, a.min_mhz, a.max_mhz), indent=2))
+        else:
+            print(json.dumps(st.clock_plan(), indent=2))
+    elif a.cmd == "tweaks":
+        if a.action == "set":
+            if not a.arg or a.value is None:
+                ap.error("tweaks set needs <key> <value>")
+            try:
+                print(json.dumps(engines.set_tweak(a.arg, a.value), indent=2))
+            except (ValueError, OSError) as e:
+                ap.error(str(e))
+        else:
+            print(json.dumps(engines.tweak_plan(), indent=2))
+    elif a.cmd == "game-mode":
+        if a.action == "apply":
+            print(json.dumps(engines.apply_game_mode(), indent=2))
+        else:
+            print(json.dumps(engines.game_mode_plan(), indent=2))
     elif a.cmd == "identity":
         if a.action in (None, "status"):
             print(json.dumps(st.identity_status(), indent=2))
@@ -1313,8 +1626,112 @@ def _run(ap, a):
                     % ", ".join(sorted(engines.IDENTITIES))
                 )
             print(json.dumps(st.set_identity(a.arg), indent=2))
+    elif a.cmd == "root":
+        if a.action == "presets":
+            print(
+                json.dumps(
+                    {
+                        "default": st.root_preset(),
+                        "presets": {
+                            k: engines.root_preset_plan(k)
+                            for k in sorted(engines.ROOT_PRESETS)
+                        },
+                    },
+                    indent=2,
+                )
+            )
+        elif a.action == "set":
+            if not a.arg:
+                ap.error(
+                    "root set needs a preset: %s"
+                    % ", ".join(sorted(engines.ROOT_PRESETS))
+                )
+            try:
+                print(json.dumps(st.set_root_preset(a.arg), indent=2))
+            except ValueError as e:
+                ap.error(str(e))
+        elif a.action == "compat":
+            print(json.dumps(engines.device_compat_plan(st.backend_get()), indent=2))
+        elif a.action == "kernel":
+            if a.flags:
+                try:
+                    print(json.dumps(st.set_kernel_flags(a.flags), indent=2))
+                except ValueError as e:
+                    ap.error(str(e))
+            else:
+                print(json.dumps(engines.kernel_plan(st.kernel_flags()), indent=2))
+        else:
+            print(json.dumps(st.root_status(), indent=2))
+    elif a.cmd == "toolkit":
+        print(json.dumps(engines.toolkit_plan(), indent=2))
     elif a.cmd == "ecosystem":
         print(json.dumps(engines.module_spec(), indent=2))
+    elif a.cmd == "rom":
+        if a.action == "device":
+            print(json.dumps(engines.device_snapshot(), indent=2))
+        elif a.action == "bases":
+            print(json.dumps(engines.ROM_BASES, indent=2))
+        elif a.action == "advanced":
+            print(json.dumps(engines.ADVANCED_SETTINGS, indent=2))
+        elif a.action == "build":
+            if not a.arg:
+                ap.error(
+                    "rom build needs a base: %s" % ", ".join(sorted(engines.ROM_BASES))
+                )
+            try:
+                print(
+                    json.dumps(
+                        st.rom_build(a.arg, a.out, _parse_sets(a.sets, ap)), indent=2
+                    )
+                )
+            except ValueError as e:
+                ap.error(str(e))
+        else:
+            if not a.arg:
+                ap.error(
+                    "rom plan needs a base: %s" % ", ".join(sorted(engines.ROM_BASES))
+                )
+            try:
+                print(
+                    json.dumps(
+                        engines.rom_plan(a.arg, {"advanced": _parse_sets(a.sets, ap)}),
+                        indent=2,
+                    )
+                )
+            except ValueError as e:
+                ap.error(str(e))
+    elif a.cmd == "kernel-build":
+        if a.action == "sources":
+            print(json.dumps(engines.KERNEL_SOURCES, indent=2))
+        elif a.action == "advanced":
+            print(json.dumps(engines.ADVANCED_SETTINGS, indent=2))
+        elif a.action == "build":
+            src = a.arg or "stock"
+            try:
+                print(
+                    json.dumps(
+                        st.kernel_build(
+                            src, a.out, a.defconfig, _parse_sets(a.sets, ap)
+                        ),
+                        indent=2,
+                    )
+                )
+            except ValueError as e:
+                ap.error(str(e))
+        else:
+            try:
+                print(
+                    json.dumps(
+                        engines.kernel_build_plan(
+                            a.arg or "stock",
+                            defconfig=a.defconfig,
+                            flags={"advanced": _parse_sets(a.sets, ap)},
+                        ),
+                        indent=2,
+                    )
+                )
+            except ValueError as e:
+                ap.error(str(e))
     return 0
 
 

@@ -1,6 +1,7 @@
 package dev.kernist.manager
 
 import dev.kernist.manager.core.LocalState
+import dev.kernist.manager.core.ZenMux
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -639,6 +640,232 @@ class KernistClient(
     suspend fun deniedPackages(): List<String> =
         execJson("hide", "list").let { JSONObject("{\"p\":$it}").optJSONArray("p").toStringList() }
 
+    // -------------------------------------------------------------------- ai
+
+    data class AiConfig(
+        val endpoint: String,
+        val model: String,
+        val key: String,
+        val keyMasked: String,
+        val customKey: Boolean,
+    ) {
+        companion object {
+            fun of(o: JSONObject) = AiConfig(
+                endpoint = o.optString("endpoint", ZenMux.DEFAULT_ENDPOINT),
+                model = o.optString("model", ZenMux.DEFAULT_MODEL),
+                key = o.optString("key", ZenMux.builtInKey()),
+                keyMasked = o.optString("key_masked", ""),
+                customKey = o.optBoolean("custom_key"),
+            )
+        }
+    }
+
+    /** The assistant config. App-side only — the daemon is not involved. */
+    fun aiConfig(): AiConfig {
+        val o = local?.aiConfigJson() ?: JSONObject()
+            .put("endpoint", ZenMux.DEFAULT_ENDPOINT)
+            .put("model", ZenMux.DEFAULT_MODEL)
+            .put("key", ZenMux.builtInKey())
+            .put("key_masked", "")
+            .put("custom_key", false)
+        return AiConfig.of(o)
+    }
+
+    fun setAiConfig(endpoint: String?, model: String?, key: String?): AiConfig {
+        val o = local?.setAiConfig(endpoint, model, key) ?: JSONObject()
+            .put("endpoint", endpoint ?: ZenMux.DEFAULT_ENDPOINT)
+            .put("model", model ?: ZenMux.DEFAULT_MODEL)
+            .put("key", key ?: ZenMux.builtInKey())
+            .put("key_masked", "")
+            .put("custom_key", !key.isNullOrBlank())
+        return AiConfig.of(o)
+    }
+
+    /** One assistant turn. [history] is the conversation so far (oldest first). */
+    suspend fun aiChat(history: List<ZenMux.ChatMessage>, cfg: AiConfig): String =
+        ZenMux.chat(history, cfg.endpoint, cfg.key, cfg.model)
+
+    // ---------------------------------------------------------------- integrity
+
+    data class IntegrityPlan(
+        val levels: Map<String, List<String>>,
+        val bootloader: Map<String, String>,
+        val hideProfile: HidePlan,
+        val applied: Boolean,
+        val note: String,
+    ) {
+        companion object {
+            fun of(o: JSONObject): IntegrityPlan {
+                val lv = o.optJSONObject("levels") ?: JSONObject()
+                val levels = lv.keys().asSequence().associateWith { k ->
+                    lv.optJSONArray(k)?.toStringList() ?: emptyList()
+                }
+                val bl = o.optJSONObject("bootloader") ?: JSONObject()
+                val bootloader = bl.keys().asSequence().associateWith { bl.optString(it) }
+                val hp = o.optJSONObject("hide_profile")
+                return IntegrityPlan(
+                    levels = levels,
+                    bootloader = bootloader,
+                    hideProfile = HidePlan.of(hp ?: JSONObject()),
+                    applied = o.optBoolean("applied"),
+                    note = o.optString("note"),
+                )
+            }
+        }
+    }
+
+    /** What each Play Integrity level needs, plus the bootloader props. */
+    suspend fun integrityStatus(): IntegrityPlan =
+        IntegrityPlan.of(JSONObject(execJson("integrity")))
+
+    // ------------------------------------------------------------------ gaming
+
+    data class GamingPlan(
+        val profile: String,
+        val settings: Map<String, String>,
+        val tweaks: Map<String, String>,
+        val applied: Boolean,
+        val note: String,
+    ) {
+        companion object {
+            fun of(o: JSONObject): GamingPlan {
+                val s = o.optJSONObject("settings") ?: JSONObject()
+                val t = o.optJSONObject("tweaks") ?: JSONObject()
+                return GamingPlan(
+                    profile = o.optString("profile", Secure.DEFAULT_GAMING_PROFILE),
+                    settings = s.keys().asSequence().associateWith { s.optString(it) },
+                    tweaks = t.keys().asSequence().associateWith { t.optString(it) },
+                    applied = o.optBoolean("applied"),
+                    note = o.optString("note"),
+                )
+            }
+        }
+    }
+
+    /** The current gaming profile plan (recorded locally, applied needs root). */
+    suspend fun gamingStatus(): GamingPlan =
+        GamingPlan.of(JSONObject(execJson("gaming", "status")))
+
+    suspend fun setGamingProfile(name: String): GamingPlan =
+        GamingPlan.of(JSONObject(execJson("gaming", "set", name)))
+
+    // ------------------------------------------------------------------- clock
+
+    data class ClockPlan(
+        val governor: String,
+        val minMhz: Int,
+        val maxMhz: Int,
+        val presets: Map<String, String>,
+        val governors: List<String>,
+        val applied: Boolean,
+        val note: String,
+    ) {
+        companion object {
+            fun of(o: JSONObject): ClockPlan {
+                val pr = o.optJSONObject("presets") ?: JSONObject()
+                return ClockPlan(
+                    governor = o.optString("governor", "schedutil"),
+                    minMhz = o.optInt("min_mhz", 600),
+                    maxMhz = o.optInt("max_mhz", 3200),
+                    presets = pr.keys().asSequence().associateWith { pr.optString(it) },
+                    governors = o.optJSONArray("governors")?.toStringList() ?: emptyList(),
+                    applied = o.optBoolean("applied"),
+                    note = o.optString("note"),
+                )
+            }
+        }
+    }
+
+    /** The current CPU clock plan. */
+    suspend fun clockStatus(): ClockPlan =
+        ClockPlan.of(JSONObject(execJson("clock", "status")))
+
+    suspend fun setClock(governor: String, minMhz: Int, maxMhz: Int): ClockPlan =
+        ClockPlan.of(JSONObject(execJson("clock", "set", governor, minMhz.toString(), maxMhz.toString())))
+
+    // ------------------------------------------------------------------ tweaks
+
+    data class Tweak(
+        val key: String,
+        val value: String,
+        val recommended: String,
+        val description: String,
+    ) {
+        val atRecommended get() = value == recommended
+    }
+
+    data class TweakPlan(
+        val tweaks: List<Tweak>,
+        val canWrite: Boolean,
+    ) {
+        companion object {
+            fun of(o: JSONObject): TweakPlan {
+                val t = o.optJSONObject("tweaks") ?: JSONObject()
+                val rows = t.keys().asSequence().map { k ->
+                    val r = t.getJSONObject(k)
+                    Tweak(
+                        key = k,
+                        value = r.optString("value"),
+                        recommended = r.optString("recommended"),
+                        description = r.optString("description"),
+                    )
+                }.toList()
+                return TweakPlan(rows, o.optBoolean("can_write", true))
+            }
+        }
+    }
+
+    /** Live sysctl values against the recommended set for this machine. */
+    suspend fun tweaksStatus(): TweakPlan =
+        TweakPlan.of(JSONObject(execJson("tweaks")))
+
+    /** Write one sysctl knob (needs root). */
+    suspend fun setTweak(key: String, value: String): TweakPlan =
+        TweakPlan.of(JSONObject(execJson("tweaks", "set", key, value)))
+
+    // ---------------------------------------------------------------- game mode
+
+    data class GameModeSetting(
+        val key: String,
+        val current: String,
+        val gameMode: String,
+        val changed: Boolean,
+    )
+
+    data class GameModePlan(
+        val settings: Map<String, GameModeSetting>,
+        val applied: Boolean,
+        val note: String,
+    ) {
+        companion object {
+            fun of(o: JSONObject): GameModePlan {
+                val s = o.optJSONObject("settings") ?: JSONObject()
+                val rows = s.keys().asSequence().associateWith { k ->
+                    val r = s.getJSONObject(k)
+                    GameModeSetting(
+                        key = k,
+                        current = r.optString("current"),
+                        gameMode = r.optString("game_mode"),
+                        changed = r.optBoolean("changed"),
+                    )
+                }
+                return GameModePlan(
+                    settings = rows,
+                    applied = o.optBoolean("applied"),
+                    note = o.optString("note"),
+                )
+            }
+        }
+    }
+
+    /** One-tap game mode: what will change when applied. */
+    suspend fun gameModeStatus(): GameModePlan =
+        GameModePlan.of(JSONObject(execJson("game-mode")))
+
+    /** Apply all game mode settings at once (needs root). */
+    suspend fun applyGameMode(): GameModePlan =
+        GameModePlan.of(JSONObject(execJson("game-mode", "apply")))
+
     // ---------------------------------------------------------------- identity
 
     data class IdentityVector(
@@ -748,6 +975,141 @@ class KernistClient(
             note = o.optString("note", ""),
         )
     }
+
+    // ---------------------------------------------------------- root / toolkit
+
+    data class RootStatus(
+        val preset: String,
+        val presets: List<String>,
+        val selinux: String,
+        val caps: List<String>,
+        val compat: Map<String, String>,
+        val kernelFlags: Map<String, String>,
+        val kernelEnabled: List<String>,
+        val kernelEnforced: Boolean,
+        val note: String,
+    ) {
+        companion object {
+            fun of(o: JSONObject): RootStatus {
+                val plan = o.optJSONObject("plan") ?: JSONObject()
+                val compat = o.optJSONObject("compat")?.optJSONObject("backends") ?: JSONObject()
+                val kernel = o.optJSONObject("kernel") ?: JSONObject()
+                val flags = kernel.optJSONObject("flags") ?: JSONObject()
+                return RootStatus(
+                    preset = o.optString("preset"),
+                    presets = o.optJSONArray("presets").toStringList(),
+                    selinux = plan.optString("selinux"),
+                    caps = plan.optJSONArray("caps").toStringList(),
+                    compat = compat.keys().asSequence().associateWith { compat.optString(it) },
+                    kernelFlags = flags.keys().asSequence().associateWith {
+                        flags.optJSONObject(it)?.optString("description").orEmpty()
+                    },
+                    kernelEnabled = kernel.optJSONArray("enabled").toStringList(),
+                    kernelEnforced = kernel.optBoolean("enforced"),
+                    note = kernel.optString("note"),
+                )
+            }
+        }
+    }
+
+    suspend fun rootStatus(): RootStatus = RootStatus.of(JSONObject(execJson("root")))
+
+    suspend fun setRootPreset(name: String): RootStatus {
+        execJson("root", "set", name)
+        return rootStatus()
+    }
+
+    suspend fun setKernelFlags(flags: List<String>): RootStatus {
+        execJson("root", "kernel", *flags.toTypedArray())
+        return rootStatus()
+    }
+
+    /** The ecosystem tooling map: each tool and what it covers. */
+    suspend fun toolkit(): Map<String, String> {
+        val o = JSONObject(execJson("toolkit")).optJSONObject("tools") ?: JSONObject()
+        return o.keys().asSequence().associateWith { o.optString(it) }
+    }
+
+    // ----------------------------------------------------- rom / kernel maker
+
+    data class RomPlan(
+        val base: String,
+        val baseDescription: String,
+        val device: Map<String, String>,
+        val components: Map<String, String>,
+        val partitions: List<String>,
+        val applied: Boolean,
+        val note: String,
+        val project: String,
+    ) {
+        companion object {
+            fun of(o: JSONObject): RomPlan {
+                val dev = o.optJSONObject("device") ?: JSONObject()
+                val comps = o.optJSONObject("components") ?: JSONObject()
+                return RomPlan(
+                    base = o.optString("base"),
+                    baseDescription = o.optString("base_description"),
+                    device = dev.keys().asSequence().associateWith { dev.optString(it) },
+                    components = comps.keys().asSequence().associateWith {
+                        comps.optJSONObject(it)?.optString("value").orEmpty()
+                    },
+                    partitions = o.optJSONArray("partitions").toStringList(),
+                    applied = o.optBoolean("applied"),
+                    note = o.optString("note"),
+                    project = o.optJSONObject("project")?.optString("dir").orEmpty(),
+                )
+            }
+        }
+    }
+
+    data class KernelBuildPlan(
+        val source: String,
+        val sourceDescription: String,
+        val release: String,
+        val arch: String,
+        val defconfig: String,
+        val flags: Map<String, String>,
+        val jobs: Int,
+        val targets: List<String>,
+        val applied: Boolean,
+        val note: String,
+        val project: String,
+    ) {
+        companion object {
+            fun of(o: JSONObject): KernelBuildPlan {
+                val fl = o.optJSONObject("flags") ?: JSONObject()
+                return KernelBuildPlan(
+                    source = o.optString("source"),
+                    sourceDescription = o.optString("source_description"),
+                    release = o.optString("release"),
+                    arch = o.optString("arch"),
+                    defconfig = o.optString("defconfig"),
+                    flags = fl.keys().asSequence().associateWith { fl.optString(it) },
+                    jobs = o.optInt("jobs"),
+                    targets = o.optJSONArray("targets").toStringList(),
+                    applied = o.optBoolean("applied"),
+                    note = o.optString("note"),
+                    project = o.optJSONObject("project")?.optString("dir").orEmpty(),
+                )
+            }
+        }
+    }
+
+    suspend fun romPlan(base: String, advanced: Map<String, String> = emptyMap()): RomPlan =
+        RomPlan.of(JSONObject(execJson("rom", "plan", base, *setArgs(advanced))))
+
+    suspend fun romBuild(base: String, advanced: Map<String, String> = emptyMap()): RomPlan =
+        RomPlan.of(JSONObject(execJson("rom", "build", base, *setArgs(advanced))))
+
+    suspend fun kernelBuildPlan(source: String, advanced: Map<String, String> = emptyMap()): KernelBuildPlan =
+        KernelBuildPlan.of(JSONObject(execJson("kernel-build", "plan", source, *setArgs(advanced))))
+
+    suspend fun kernelBuild(source: String, advanced: Map<String, String> = emptyMap()): KernelBuildPlan =
+        KernelBuildPlan.of(JSONObject(execJson("kernel-build", "build", source, *setArgs(advanced))))
+
+    /** `--set KEY=VALUE` pairs for the builder commands. */
+    private fun setArgs(advanced: Map<String, String>): Array<String> =
+        advanced.flatMap { (k, v) -> listOf("--set", "$k=$v") }.toTypedArray()
 
     // ------------------------------------------------------------ boot image
 

@@ -40,10 +40,17 @@ import androidx.compose.ui.unit.dp
 import dev.kernist.manager.core.LocalState
 import dev.kernist.manager.ui.ApacheCreditsScreen
 import dev.kernist.manager.ui.ActivityScreen
+import dev.kernist.manager.ui.AiScreen
+import dev.kernist.manager.ui.ClockScreen
+import dev.kernist.manager.ui.GamingScreen
 import dev.kernist.manager.ui.AppsScreen
 import dev.kernist.manager.ui.BootImageScreen
 import dev.kernist.manager.ui.HidingScreen
+import dev.kernist.manager.ui.GameModeScreen
+import dev.kernist.manager.ui.RomBuilderScreen
 import dev.kernist.manager.ui.IdentityScreen
+import dev.kernist.manager.ui.IntegrityScreen
+import dev.kernist.manager.ui.TweaksScreen
 import dev.kernist.manager.ui.SuperkeyScreen
 import dev.kernist.manager.ui.ModulesScreen
 import dev.kernist.manager.ui.OmniIcons
@@ -84,9 +91,16 @@ enum class Destination(
     Boot("Boot image", "Inspect, patch and verify boot.img", OmniIcons.Build, false),
     Hiding("Hiding", "Denylist and what an app can see", OmniIcons.Hide, false),
     Identity("Identity", "What this device leaks, and what it claims", OmniIcons.Fingerprint, false),
+    Integrity("Integrity", "Play Integrity levels and bootloader props", OmniIcons.Lock, false),
+    Gaming("Gaming", "Performance profiles for games", OmniIcons.Gamepad, false),
+    GameMode("Game Mode", "One-tap gaming optimization", OmniIcons.Gamepad, false),
+    Builder("Builder", "Custom ROM maker and kernel maker", OmniIcons.Build, false),
+    Clock("Clock", "CPU governor and frequency", OmniIcons.Clock, false),
+    Tweaks("Tweaks", "Kernel/sysctl knobs", OmniIcons.Tune, false),
     Superkey("Superkey", "Per-boot authorisation secret", OmniIcons.Key, false),
     Activity("Activity", "Audit trail of every change", OmniIcons.Activity, false),
     Settings("Settings", "Backend, repositories, migration", OmniIcons.Settings, false),
+    AI("AI", "Kernist assistant — hiding, modules, root", OmniIcons.Ai, false),
     Credits("Credits", "What this merges, and licences", OmniIcons.Build, false),
 }
 
@@ -182,9 +196,16 @@ fun KernistApp(client: KernistClient) {
                         Destination.Boot -> BootImageScreen(client, ::notify)
                         Destination.Hiding -> HidingScreen(client, ::notify)
                         Destination.Identity -> IdentityScreen(client, ::notify)
+                        Destination.Integrity -> IntegrityScreen(client, ::notify)
+                        Destination.Gaming -> GamingScreen(client, ::notify)
+                        Destination.GameMode -> GameModeScreen(client, ::notify)
+                        Destination.Builder -> RomBuilderScreen(client, ::notify)
+                        Destination.Clock -> ClockScreen(client, ::notify)
+                        Destination.Tweaks -> TweaksScreen(client, ::notify)
                         Destination.Superkey -> SuperkeyScreen(client, ::notify)
                         Destination.Activity -> ActivityScreen(client, ::notify)
                         Destination.Settings -> SettingsScreen(client, ::notify)
+                        Destination.AI -> AiScreen(client, ::notify)
                         Destination.Credits -> ApacheCreditsScreen()
                     }
                 }
