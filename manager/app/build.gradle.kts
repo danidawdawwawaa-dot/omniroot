@@ -12,8 +12,8 @@ android {
         applicationId = "dev.kernist.manager"
         minSdk = 30          // Android 11+: needed for the LKM / init_boot paths
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.6"
+        versionCode = 7
+        versionName = "0.7"
         resourceConfigurations += listOf("en")
     }
 

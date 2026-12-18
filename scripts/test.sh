@@ -1116,7 +1116,7 @@ echo "== flashable module zip =="
 MZ="$TMP/modulezip"
 mkdir -p "$MZ/extracted" "$MZ/data/adb"
 bash "$ROOT/scripts/build-module-zip.sh" >/dev/null 2>&1 || true
-MZZIP=$(ls "$ROOT"/dist/kernist-module-v*.zip 2>/dev/null | head -1)
+MZZIP=$(ls "$ROOT"/dist/kernist-module-v*.zip 2>/dev/null | sort -V | tail -1)
 check "module zip builds" "[ -n '$MZZIP' ] && [ -f '$MZZIP' ]"
 if [ -f "$MZZIP" ]; then
   check "zip has module.prop"       "unzip -l '$MZZIP' | rg -q 'module.prop'"
