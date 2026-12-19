@@ -45,6 +45,12 @@ done
 
 mkdir -p "$CACHE" "$LIBS" "$CPDIR" "$DIST"
 
+# minSdk comes from build.gradle.kts, never written twice. The APK and what
+# gradle says must agree or a device can be locked out of a release.
+MIN_SDK=$(sed -n 's/.*minSdk *= *\([0-9]*\).*/\1/p' "$ROOT/manager/app/build.gradle.kts" | head -1)
+MIN_SDK="${MIN_SDK:-30}"
+say "minSdk $MIN_SDK from build.gradle.kts"
+
 # ---------------------------------------------------------------- toolchain
 ensure_kotlinc() {
   [ -x "$KC/bin/kotlinc" ] && return 0
@@ -314,7 +320,7 @@ EXTRAPKG=$(echo $RES_R_PACKAGES | tr ' ' ':')
   --manifest "$APP/AndroidManifest.xml" \
   --java gen -o base.apk \
   res/app.zip res/lib-*.zip \
-  --min-sdk-version 30 --target-sdk-version 35 \
+  --min-sdk-version "$MIN_SDK" --target-sdk-version 35 \
   --version-code "$VCODE" --version-name "$VNAME" \
   --extra-packages "$EXTRAPKG" \
   --auto-add-overlay || die "aapt2 link"
@@ -366,7 +372,7 @@ say "dexing"
 # metadata" because D8 is older than kotlin 2.2 - metadata is cosmetic at
 # runtime, so only real failures matter. Read D8's exit code, not its chatter.
 java -Xmx2g -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 \
-  --min-api 30 --lib "$PLATFORM" --output dex \
+  --min-api "$MIN_SDK" --lib "$PLATFORM" --output dex \
   classes.jar rclasses.jar "${DEXJARS[@]}" >dex.log 2>&1
 d8rc=$?
 grep -E "^(Error|FAILURE)" dex.log | head -10

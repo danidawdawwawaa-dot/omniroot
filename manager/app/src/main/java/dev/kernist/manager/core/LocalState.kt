@@ -232,18 +232,33 @@ class LocalState(private val root: File) {
     fun currentGameState(): Map<String, String> {
         val clock = readJson(clockFile)
         val tweaks = currentTweaks()
+        // Real values first: the device's own governor and clock range, read
+        // from cpufreq on every core present. The saved clock.json is only the
+        // fallback for a device that exposes nothing.
+        val cpu0 = File("/sys/devices/system/cpu/cpu0/cpufreq")
+        val gov = cpu0.resolve("scaling_governor").readTextOr("").ifEmpty {
+            clock.optString("governor", "schedutil")
+        }
+        fun mhz(name: String, path: String, fallback: String): String =
+            cpu0.resolve(path).readTextOr("").trim().toIntOrNull()
+                ?.let { (it / 1000).toString() } ?: clock.optString(name, fallback)
+        val gpuDir = File("/sys/class/kgsl/kgsl-3d0/devfreq")
         return buildMap {
-            put("governor", clock.optString("governor", "schedutil"))
-            put("cpu_min_mhz", clock.optInt("min_mhz", 600).toString())
-            put("cpu_max_mhz", clock.optInt("max_mhz", 3200).toString())
-            put("gpu_floor_mhz", tweaks["gpu_floor_mhz"] ?: "400")
-            put("swappiness", tweaks["vm.swappiness"] ?: "60")
-            put("vfs_cache_pressure", tweaks["vm.vfs_cache_pressure"] ?: "50")
+            put("governor", gov)
+            put("cpu_min_mhz", mhz("min_mhz", "scaling_min_freq", "600"))
+            put("cpu_max_mhz", mhz("max_mhz", "scaling_max_freq", "3200"))
+            put("gpu_floor_mhz", gpuDir.resolve("min_freq").readTextOr("").trim().toIntOrNull()
+                ?.let { (it / 1000000).toString() } ?: tweaks["gpu_floor_mhz"] ?: "400")
+            put("swappiness", tweaks["vm.swappiness"].orEmpty().ifEmpty { "60" })
+            put("vfs_cache_pressure", tweaks["vm.vfs_cache_pressure"].orEmpty().ifEmpty { "50" })
             put("game_mode", "off")  // not tracked yet
             put("high_touch_polling", "off")  // not tracked yet
             put("disable_analytics", "off")  // not tracked yet
         }
     }
+
+    private fun File.readTextOr(fallback: String): String =
+        try { if (exists()) readText() else fallback } catch (e: Exception) { fallback }
 
     fun gameModeJson(): JSONObject = Secure.gameModePlan(currentGameState())
 
