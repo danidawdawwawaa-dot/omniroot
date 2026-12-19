@@ -1280,6 +1280,14 @@ def main(argv=None):
 
     sub.add_parser("toolkit")
 
+    # What a root loader sees when it probes for a manager: the identity block
+    # that lets Shark / GhostLock-style tools accept kernist like KernelSU.
+    mgp = sub.add_parser("manager")
+    mgp.add_argument(
+        "action", nargs="?", default="identity", choices=["identity", "compat"]
+    )
+    mgp.add_argument("arg", nargs="?")
+
     rmb = sub.add_parser("rom")
     rmb.add_argument(
         "action",
@@ -1664,6 +1672,25 @@ def _run(ap, a):
             print(json.dumps(st.root_status(), indent=2))
     elif a.cmd == "toolkit":
         print(json.dumps(engines.toolkit_plan(), indent=2))
+    elif a.cmd == "manager":
+        if a.action == "compat":
+            # Is a given manager package one a kernist-aware loader accepts?
+            pkg = a.arg or engines.MANAGER_IDENTITY["package"]
+            known = engines.MANAGER_IDENTITY["compatible_packages"]
+            print(
+                json.dumps(
+                    {
+                        "package": pkg,
+                        "compatible": pkg in known,
+                        "kernist_is_manager": pkg
+                        == engines.MANAGER_IDENTITY["package"],
+                        "family": engines.MANAGER_IDENTITY["family"],
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(json.dumps(engines.MANAGER_IDENTITY, indent=2))
     elif a.cmd == "ecosystem":
         print(json.dumps(engines.module_spec(), indent=2))
     elif a.cmd == "rom":

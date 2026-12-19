@@ -1298,6 +1298,36 @@ MANAGER_PACKAGES = {
     "dev.kernist.manager": "kernist",
 }
 
+# What a root loader (Shark, GhostLock, ...) looks for when it decides whether a
+# manager is installed: a package it can read ksud from, and an `su` the kernel
+# late-load can hand root to. kernist speaks the same kernel-manager protocol as
+# KernelSU, so a loader's "compatible manager" probe should accept it too.
+# `manager_id` is what the loader records as the chosen manager; `ksud_path` is
+# where the loader expects to find the module-loading binary.
+MANAGER_IDENTITY = {
+    "manager_id": "kernist",
+    "package": "dev.kernist.manager",
+    "label": "kernist",
+    # A loader that requires libksud.so finds ours under the same name, so the
+    # "any manager that ships ksud" check passes without a special case.
+    "ksud_name": "libksud.so",
+    "ksud_path": "/data/adb/kernist/ksud",
+    "su_path": "/data/adb/kernist/su",
+    # The KernelSU family protocol kernist implements, advertised so a loader
+    # that gates on a family name (not a package) can match it.
+    "family": "kernelsu",
+    "compatible_packages": [
+        "dev.kernist.manager",
+        "me.weishu.kernelsu",
+        "com.rifsxd.ksunext",
+        "com.resukisu.resukisu",
+        "com.sukisu.ultra",
+        "com.sukisu.nova",
+        "org.rouyashiki.yukisu",
+        "me.yuki.fina",
+    ],
+}
+
 # Paths a `su` probe walks. The probe is expected to fail on a clean device --
 # that is the point.
 SU_PATHS = (

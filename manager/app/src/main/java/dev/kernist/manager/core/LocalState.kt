@@ -1393,6 +1393,19 @@ class LocalState(private val root: File) {
                 else -> rootStatusJson().toString(2)
             }
             "toolkit" -> Secure.toolkitPlan().toString(2)
+            "manager" -> when (action) {
+                "compat" -> {
+                    val pkg = args.getOrNull(2) ?: Secure.MANAGER_IDENTITY["package"] as String
+                    val known = Secure.MANAGER_IDENTITY["compatible_packages"] as List<*>
+                    JSONObject()
+                        .put("package", pkg)
+                        .put("compatible", pkg in known)
+                        .put("kernist_is_manager", pkg == Secure.MANAGER_IDENTITY["package"])
+                        .put("family", Secure.MANAGER_IDENTITY["family"])
+                        .toString(2)
+                }
+                else -> JSONObject(Secure.MANAGER_IDENTITY).toString(2)
+            }
             "rom" -> when (action) {
                 "device" -> JSONObject(deviceSnapshot()).toString(2)
                 "bases" -> JSONObject().apply {

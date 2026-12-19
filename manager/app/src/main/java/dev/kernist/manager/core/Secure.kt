@@ -501,6 +501,32 @@ object Secure {
         "dev.kernist.manager" to "kernist",
     )
 
+    /**
+     * What a root loader (Shark, GhostLock, ...) looks for when deciding a
+     * manager is installed: a readable package, ksud to load modules with, and
+     * an su to hand root to. kernist speaks the KernelSU family protocol, so a
+     * loader's compatibility probe should accept it like any other manager.
+     */
+    val MANAGER_IDENTITY: Map<String, Any> = linkedMapOf(
+        "manager_id" to "kernist",
+        "package" to "dev.kernist.manager",
+        "label" to "kernist",
+        "ksud_name" to "libksud.so",
+        "ksud_path" to "/data/adb/kernist/ksud",
+        "su_path" to "/data/adb/kernist/su",
+        "family" to "kernelsu",
+        "compatible_packages" to listOf(
+            "dev.kernist.manager",
+            "me.weishu.kernelsu",
+            "com.rifsxd.ksunext",
+            "com.resukisu.resukisu",
+            "com.sukisu.ultra",
+            "com.sukisu.nova",
+            "org.rouyashiki.yukisu",
+            "me.yuki.fina",
+        ),
+    )
+
     /** Paths a su probe walks. Expected to fail on a clean device. */
     val SU_PATHS: List<String> = listOf(
         "/system/bin/su",
