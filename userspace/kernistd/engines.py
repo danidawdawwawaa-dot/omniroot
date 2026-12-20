@@ -1328,6 +1328,331 @@ MANAGER_IDENTITY = {
     ],
 }
 
+# ----------------------------------------------------------------- root paths
+#
+# Not every device gets to patch a boot image: the bootloader has to be
+# unlocked first, and on many carrier/OEM devices it never is. Temporary-root
+# loaders exploit a kernel bug instead, get uid 0 for the running session, and
+# on success can hand that to a KernelSU-family manager to load modules. They
+# are external tools: kernist does not run them, it says which one fits this
+# device, what it costs, and where it comes from.
+#
+# `kernel_min`/`kernel_max` are the *supported* range as the exploit's own
+# project states it, compared on (major, minor) only. A method whose range is
+# narrowed later must be edited here, not guessed at in the UI.
+TEMPORARY_ROOT = {
+    "ghostlock": {
+        "label": "GhostLock",
+        "cve": "CVE-2026-43499",
+        "vector": "rtmutex remove_waiter() use-after-free",
+        "kernel_min": "5.10",
+        "kernel_max": "6.12",
+        "soc": None,
+        "needs": ["kernel offsets for this build", "the GhostLock app"],
+        "gives": "temporary uid 0 on a locked bootloader",
+        "modules_after": True,
+        "persistent": False,
+        "risk": "medium",
+        "source": "github.com/YuKongA/ghostlock-app",
+    },
+    "shark": {
+        "label": "Shark",
+        "cve": "vendor advisory",
+        "vector": "vendor kernel bug driven over adb/Shizuku",
+        "kernel_min": "4.14",
+        "kernel_max": "6.6",
+        "soc": "Qualcomm/MediaTek (OnePlus, OPPO, Realme, iQOO)",
+        "needs": ["adb shell or Shizuku", "the Shark app"],
+        "gives": "temporary root shell without unlocking",
+        "modules_after": False,
+        "persistent": False,
+        "risk": "medium",
+        "source": "Shark app (t.me/modulostk guides)",
+    },
+    "dfroot": {
+        "label": "DFRoot",
+        "cve": "CVE-2026-43284",
+        "vector": "DirtyFrag page-cache write",
+        "kernel_min": "5.10",
+        "kernel_max": "6.12",
+        "soc": None,
+        "needs": ["the DFRoot app", "a KernelSU-compatible manager"],
+        "gives": "uid 0, then a loaded kernel module",
+        "modules_after": True,
+        "persistent": False,
+        "risk": "medium",
+        "source": "github.com/diabl0w/DFRoot",
+    },
+    "dirtyfrag": {
+        "label": "DirtyFrag",
+        "cve": "CVE-2026-43284",
+        "vector": "DirtyFrag page-cache write (hardened fork)",
+        "kernel_min": "5.10",
+        "kernel_max": "6.12",
+        "soc": None,
+        "needs": ["the DirtyFrag app"],
+        "gives": "temporary uid 0 without unlocking",
+        "modules_after": True,
+        "persistent": False,
+        "risk": "medium",
+        "source": "xdaforums.com/t/app-root-dirtyfrag",
+    },
+    "magpie": {
+        "label": "Magpie",
+        "cve": "vendor advisory",
+        "vector": "patched boot.img via exploit-assisted flash",
+        "kernel_min": "4.9",
+        "kernel_max": "6.12",
+        "soc": "MediaTek",
+        "needs": ["MediaTek SoC", "the Magpie tool"],
+        "gives": "persistent root after a patch-and-flash",
+        "modules_after": True,
+        "persistent": True,
+        "risk": "high",
+        "source": "github.com/TanPeiSi/Magpie",
+    },
+}
+
+# The boot-image routes: they need an unlocked bootloader, and they are the
+# only ones that survive a reboot on their own. Kept next to the exploit table
+# so one planner ranks everything a device could do.
+BOOT_IMAGE_PATHS = {
+    "magisk": {
+        "label": "Magisk",
+        "needs": ["unlocked bootloader", "patched boot image"],
+        "gives": "systemless root, wide module support",
+        "risk": "low",
+    },
+    "kernelsu": {
+        "label": "KernelSU",
+        "needs": ["unlocked bootloader", "patched boot image", "GKI kernel"],
+        "gives": "kernel-level su, KernelSU modules",
+        "risk": "low",
+    },
+    "apatch": {
+        "label": "APatch",
+        "needs": ["unlocked bootloader", "patched boot image", "CONFIG_KALLSYMS"],
+        "gives": "kernel-level su with a superkey",
+        "risk": "low",
+    },
+}
+
+ROOT_PATHS = tuple(BOOT_IMAGE_PATHS) + tuple(TEMPORARY_ROOT)
+
+_RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
+
+
+def _kmajmin(release):
+    """(major, minor) from a kernel release, or None when it says nothing.
+
+    "5.10.236-android13" -> (5, 10). A string with no digits at the front is not
+    a guess we get to make: None means unknown, and every caller must say so.
+    """
+    import re as _re
+
+    m = _re.match(r"\s*(\d+)\.(\d+)", str(release or ""))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _in_range(km, lo, hi):
+    """Is (major, minor) inside [lo, hi], inclusive on both ends?"""
+    a, b = _kmajmin(lo), _kmajmin(hi)
+    if km is None or a is None or b is None:
+        return None
+    return a <= km <= b
+
+
+def loader_plan(kernel="", patch="", soc="", unlocked=None, methods=()):
+    """Rank every root path for one device.
+
+    `available` is tri-state on purpose: True (in range), False (out of range or
+    bootloader locked) and None (no kernel facts, or a method the device's SoC
+    rules out but cannot be confirmed). A screen that printed "no" for "I don't
+    know" would be the same lie as an empty denylist claiming enforcement.
+
+    `methods` narrows the temporary-root table (default: all of them).
+    """
+    km = _kmajmin(kernel)
+    wanted = set(methods) or set(TEMPORARY_ROOT)
+    rows = []
+
+    for name, spec in BOOT_IMAGE_PATHS.items():
+        ok = True if unlocked else (False if unlocked is False else None)
+        rows.append(
+            {
+                "method": name,
+                "label": spec["label"],
+                "kind": "boot-image",
+                "available": ok,
+                "needs_unlock": True,
+                "risk": spec["risk"],
+                "needs": list(spec["needs"]),
+                "gives": spec["gives"],
+                "source": None,
+                "reason": (
+                    "bootloader is unlocked: flash a patched boot image"
+                    if ok
+                    else (
+                        "needs an unlocked bootloader, which this device does not have"
+                        if ok is False
+                        else "needs an unlocked bootloader; unlock state unknown"
+                    )
+                ),
+            }
+        )
+
+    for name, spec in TEMPORARY_ROOT.items():
+        if name not in wanted:
+            continue
+        fits = _in_range(km, spec["kernel_min"], spec["kernel_max"])
+        reason = ""
+        if fits is None:
+            reason = "unknown: no kernel release to compare against %s-%s" % (
+                spec["kernel_min"],
+                spec["kernel_max"],
+            )
+        elif fits:
+            reason = "kernel %s is inside %s-%s" % (
+                kernel,
+                spec["kernel_min"],
+                spec["kernel_max"],
+            )
+        else:
+            reason = "kernel %s is outside %s-%s" % (
+                kernel or "?",
+                spec["kernel_min"],
+                spec["kernel_max"],
+            )
+        soc_ok = None
+        if spec["soc"] and soc:
+            soc_ok = any(
+                word.lower() in soc.lower()
+                for word in spec["soc"].replace("(", " ").replace(")", " ").split()
+                if word[0].isalnum()
+            )
+            if not soc_ok:
+                fits = False
+                reason += "; SoC %s is not one it supports" % soc
+        rows.append(
+            {
+                "method": name,
+                "label": spec["label"],
+                "kind": "temporary",
+                "available": fits,
+                "needs_unlock": False,
+                "risk": spec["risk"],
+                "cve": spec["cve"],
+                "vector": spec["vector"],
+                "kernel": [spec["kernel_min"], spec["kernel_max"]],
+                "needs": list(spec["needs"]),
+                "gives": spec["gives"],
+                "modules_after": spec["modules_after"],
+                "persistent": spec["persistent"],
+                "source": spec["source"],
+                "reason": reason,
+            }
+        )
+
+    # Best fit first: something that works now beats something that might, and a
+    # method that works on a locked bootloader beats one that would need an
+    # unlock the device does not have. Ties go to the lower-risk method.
+    def rank(row):
+        return (
+            0 if row["available"] is True else (2 if row["available"] is None else 1),
+            0 if (row["kind"] == "temporary" and unlocked is not True) else 1,
+            _RISK_ORDER.get(row["risk"], 1),
+        )
+
+    rows.sort(key=rank)
+    return {
+        "device": {"kernel": kernel, "patch": patch, "soc": soc, "unlocked": unlocked},
+        "plan": rows,
+        "best": rows[0]["method"] if rows and rows[0]["available"] is True else None,
+        "known": len(TEMPORARY_ROOT) + len(BOOT_IMAGE_PATHS),
+    }
+
+
+# ------------------------------------------------------------ proof of root
+#
+# "Am I rooted well?" is not one question: su can exist while a module cannot
+# load, or load while the bootloader is still advertised as unlocked to every
+# app that asks. Each check below is one fact, its points, and what a user does
+# about it. The score is the sum, and the gaps are the checks that did not pass
+# -- never silently folded into the total.
+ROOT_SCORE_CHECKS = {
+    "bootloader": {
+        "max": 20,
+        "good": "locked",
+        "fix": "re-lock the bootloader after flashing (fastboot flashing lock)",
+    },
+    "verified_boot": {
+        "max": 15,
+        "good": "green",
+        "fix": "restore a signed vbmeta / re-enable verity",
+    },
+    "selinux": {
+        "max": 15,
+        "good": "enforcing",
+        "fix": "setenforce 1 and fix the policy",
+    },
+    "su": {"max": 10, "good": True, "fix": "install a manager that provides su"},
+    "manager": {"max": 10, "good": True, "fix": "install the kernist manager package"},
+    "modules": {
+        "max": 10,
+        "good": True,
+        "fix": "load a module to prove the backend works",
+    },
+    "integrity": {
+        "max": 10,
+        "good": "meets_device",
+        "fix": "add a hiding profile and deny the app doing the check",
+    },
+    "patch": {
+        "max": 10,
+        "good": "current",
+        "fix": "update to the newest security patch the device supports",
+    },
+}
+
+
+def root_score(facts):
+    """0-100 root-quality score from observations, with every gap named.
+
+    `facts` keys are the check names; missing means unknown, which scores 0 and
+    appears in `gaps` with the fix -- the user asked for a number, so a gap has
+    to be visible, not averaged away.
+    """
+    checks = []
+    for name, spec in ROOT_SCORE_CHECKS.items():
+        got = facts.get(name)
+        ok = got is not None and got == spec["good"]
+        checks.append(
+            {
+                "check": name,
+                "ok": ok,
+                "points": spec["max"] if ok else 0,
+                "max": spec["max"],
+                "detail": "unknown" if got is None else str(got),
+                "fix": spec["fix"],
+            }
+        )
+    score = min(100, sum(c["points"] for c in checks))
+    gaps = [c for c in checks if not c["ok"]]
+    return {
+        "score": score,
+        "max": 100,
+        "grade": "excellent"
+        if score >= 90
+        else "good"
+        if score >= 70
+        else "partial"
+        if score >= 40
+        else "poor",
+        "checks": checks,
+        "gaps": gaps,
+    }
+
+
 # Paths a `su` probe walks. The probe is expected to fail on a clean device --
 # that is the point.
 SU_PATHS = (

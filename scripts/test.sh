@@ -797,6 +797,42 @@ check "no persona claims enforcement (map or JSON form)" \
 check "the python persona says why it is not enforced" \
   "python3 -c 'import sys;sys.path.insert(0,\"$ROOT/userspace/kernistd\");import engines;sys.exit(0 if engines.identity_plan(\"stock\")[\"why\"] and not engines.identity_plan(\"stock\")[\"enforced\"] else 1)'"
 
+echo "== root paths: temporary-root loaders are ranked honestly =="
+# GhostLock, Shark, DFRoot, DirtyFrag and Magpie give uid 0 on a *locked*
+# bootloader; the boot-image routes need an unlock. The planner must say which
+# fits this device, and say "unknown" (not "no") when it lacks the kernel.
+RP() { python3 -c "import sys;sys.path.insert(0,\"$ROOT/userspace/kernistd\");import engines;$1"; }
+check "every temporary-root method is complete" "$(cat <<'PY'
+python3 -c 'import sys;sys.path.insert(0,"'"$ROOT"'/userspace/kernistd");import engines
+req=("label","cve","kernel_min","kernel_max","soc","needs","gives","modules_after","persistent","risk","source")
+sys.exit(0 if engines.TEMPORARY_ROOT and all(all(k in e for k in req) for e in engines.TEMPORARY_ROOT.values()) else 1)'
+PY
+)"
+check "ghostlock, shark, dfroot are known methods" \
+  "python3 -c 'import sys;sys.path.insert(0,\"$ROOT/userspace/kernistd\");import engines;sys.exit(0 if {\"ghostlock\",\"shark\",\"dfroot\"} <= set(engines.TEMPORARY_ROOT) else 1)'"
+eq "5.10 locked -> ghostlock is the best fit" \
+  "$(RP 'print(engines.loader_plan(kernel="5.10.236",unlocked=False)["plan"][0]["method"])')" ghostlock
+eq "unlocked 5.10 -> a boot-image route is the best fit" \
+  "$(RP 'print(engines.loader_plan(kernel="5.10.236",unlocked=True)["plan"][0]["method"])')" magisk
+eq "kernel 4.9 -> only magpie fits" \
+  "$(RP 'print(sorted(r["method"] for r in engines.loader_plan(kernel="4.9.190")["plan"] if r["available"] and r["kind"]=="temporary"))')" "['magpie']"
+eq "no kernel facts -> unknown, never false" \
+  "$(RP 'print({r["available"] for r in engines.loader_plan()["plan"] if r["kind"]=="temporary"})')" "{None}"
+eq "6.12 edge is inside ghostlock's range" \
+  "$(RP 'print(next(r["available"] for r in engines.loader_plan(kernel="6.12.1")["plan"] if r["method"]=="ghostlock"))')" True
+eq "6.13 is outside ghostlock's range" \
+  "$(RP 'print(next(r["available"] for r in engines.loader_plan(kernel="6.13.0")["plan"] if r["method"]=="ghostlock"))')" False
+eq "5.10.0 lower edge counts" \
+  "$(RP 'print(next(r["available"] for r in engines.loader_plan(kernel="5.10.0")["plan"] if r["method"]=="ghostlock"))')" True
+eq "every plan row says why" \
+  "$(RP 'print(all(r.get("reason") for r in engines.loader_plan(kernel="5.10.1",unlocked=False)["plan"]))')" True
+eq "score is bounded 0..100" \
+  "$(RP 'print(0<=engines.root_score({"bootloader":"unlocked","selinux":"enforcing"})["score"]<=100)')" True
+eq "score names its gaps" \
+  "$(RP 'print(bool(engines.root_score({})["gaps"]))')" True
+eq "perfect facts score 100" \
+  "$(RP 'print(engines.root_score({k:v["good"] for k,v in engines.ROOT_SCORE_CHECKS.items()})["score"])')" 100
+
 echo "== dependency cache honesty =="
 # AARs are cached by artifact name, so bumping a version leaves the old file in
 # place. The build then compiles against the *old* classes while the manifest
