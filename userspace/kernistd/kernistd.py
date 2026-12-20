@@ -1159,6 +1159,31 @@ def _raises(fn):
         return True
 
 
+def _loader_device():
+    """This device as loader_plan() wants it, read defensively.
+
+    Every field may be unknown: a kernel release that cannot be read is "",
+    which the planner reports as None rather than guessing a range. The
+    bootloader state comes from ro.boot.verifiedbootstate when it exists --
+    "orange"/"yellow" mean unlocked -- and stays None when nothing says.
+    """
+    try:
+        kernel = os.uname().release
+    except (AttributeError, OSError):
+        kernel = ""
+    prop = lambda k: engines._prop("", k)
+    state = prop("ro.boot.verifiedbootstate")
+    unlocked = (
+        True if state in ("orange", "yellow") else False if state == "green" else None
+    )
+    return {
+        "kernel": kernel,
+        "patch": prop("ro.build.version.security_patch"),
+        "soc": prop("ro.board.platform") or prop("ro.hardware"),
+        "unlocked": unlocked,
+    }
+
+
 # ------------------------------------------------------------------ cli
 
 
@@ -1335,6 +1360,12 @@ def main(argv=None):
     idp.add_argument("arg", nargs="?")
 
     sub.add_parser("ecosystem")
+
+    ldp = sub.add_parser("loader")
+    ldp.add_argument(
+        "action", choices=["status", "methods", "compat"], default="status", nargs="?"
+    )
+    ldp.add_argument("arg", nargs="?")
 
     a = ap.parse_args(argv)
     if a.cmd == "selftest":
@@ -1634,6 +1665,54 @@ def _run(ap, a):
                     % ", ".join(sorted(engines.IDENTITIES))
                 )
             print(json.dumps(st.set_identity(a.arg), indent=2))
+    elif a.cmd == "loader":
+        if a.action == "methods":
+            print(
+                json.dumps(
+                    {
+                        "temporary": engines.TEMPORARY_ROOT,
+                        "boot_image": engines.BOOT_IMAGE_PATHS,
+                    },
+                    indent=2,
+                )
+            )
+        elif a.action == "compat":
+            if not a.arg:
+                ap.error(
+                    "loader compat needs a method: %s" % ", ".join(engines.ROOT_PATHS)
+                )
+            plan = engines.loader_plan(**_loader_device())
+            row = next((r for r in plan["plan"] if r["method"] == a.arg), None)
+            if row is None:
+                ap.error(
+                    "unknown method %r (have: %s)"
+                    % (a.arg, ", ".join(engines.ROOT_PATHS))
+                )
+            print(json.dumps(row, indent=2))
+        else:
+            dev = _loader_device()
+            plan = engines.loader_plan(**dev)
+            facts = {
+                "bootloader": "locked"
+                if dev["unlocked"] is False
+                else "unlocked"
+                if dev["unlocked"]
+                else None,
+                "selinux": engines.identity_facts_host().get("selinux"),
+                "su": bool(engines.identity_facts_host().get("su_paths")),
+                "manager": bool(engines.identity_facts_host().get("managers")),
+            }
+            print(
+                json.dumps(
+                    {
+                        "device": plan["device"],
+                        "plan": plan["plan"],
+                        "best": plan["best"],
+                        "score": engines.root_score(facts),
+                    },
+                    indent=2,
+                )
+            )
     elif a.cmd == "root":
         if a.action == "presets":
             print(

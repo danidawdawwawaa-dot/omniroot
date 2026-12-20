@@ -1553,12 +1553,13 @@ def loader_plan(kernel="", patch="", soc="", unlocked=None, methods=()):
             }
         )
 
-    # Best fit first: something that works now beats something that might, and a
-    # method that works on a locked bootloader beats one that would need an
+    # Best fit first: something that works now beats something that might, and
+    # something unknown beats a definite no -- "I don't know" is the better bet.
+    # A method that works on a locked bootloader beats one that would need an
     # unlock the device does not have. Ties go to the lower-risk method.
     def rank(row):
         return (
-            0 if row["available"] is True else (2 if row["available"] is None else 1),
+            0 if row["available"] is True else (1 if row["available"] is None else 2),
             0 if (row["kind"] == "temporary" and unlocked is not True) else 1,
             _RISK_ORDER.get(row["risk"], 1),
         )

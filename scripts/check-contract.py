@@ -342,6 +342,20 @@ def main():
     if p.returncode == 0:
         problems.append("backend set accepted the bare layer id 'grants'")
 
+    # ---- loader            device, plan, score (Root Radar parses all three)
+    ld = daemon(state, "loader")
+    need(ld, "device", "plan", "score", ctx="loader")
+    if ld is not None:
+        need(ld["device"], "kernel", "patch", "soc", "unlocked", ctx="loader.device")
+        need(ld["score"], "score", "grade", "checks", "gaps", ctx="loader.score")
+        rows = ld["plan"]
+        if not rows:
+            problems.append("loader plan is empty")
+        for row in rows:
+            need(row, "method", "kind", "available", "reason", ctx="loader.plan")
+        if not any(r["method"] == "ghostlock" for r in rows):
+            problems.append("loader plan lost ghostlock")
+
     # ---- start --dry-run    must never claim it started something
     p = subprocess.run(
         [sys.executable, DAEMON, "--root", state, "start", "all", "--dry-run"],
