@@ -945,6 +945,101 @@ class KernistClient(
             JSONObject(execJson("identity", "set", name)).optJSONObject("plan") ?: JSONObject(),
         )
 
+    // ------------------------------------------------------------ root radar
+
+    /** One root path as the daemon ranks it. `available` is tri-state. */
+    data class RootPath(
+        val method: String,
+        val label: String,
+        val kind: String,
+        val available: Boolean?,
+        val needsUnlock: Boolean,
+        val risk: String,
+        val reason: String,
+        val cve: String,
+        val source: String,
+        val kernel: List<String>,
+    ) {
+        companion object {
+            fun of(o: JSONObject) = RootPath(
+                method = o.optString("method"),
+                label = o.optString("label", o.optString("method")),
+                kind = o.optString("kind", "temporary"),
+                available = if (o.isNull("available")) null else o.optBoolean("available"),
+                needsUnlock = o.optBoolean("needs_unlock"),
+                risk = o.optString("risk", "medium"),
+                reason = o.optString("reason"),
+                cve = o.optString("cve"),
+                source = o.optString("source"),
+                kernel = o.optJSONArray("kernel").toStringList(),
+            )
+        }
+    }
+
+    data class RootGap(
+        val check: String,
+        val fix: String,
+        val detail: String,
+        val points: Int,
+        val max: Int,
+    )
+
+    data class RootScore(
+        val score: Int,
+        val grade: String,
+        val gaps: List<RootGap>,
+    ) {
+        companion object {
+            fun of(o: JSONObject): RootScore {
+                val g = o.optJSONArray("gaps")
+                val gaps = (0 until (g?.length() ?: 0)).map { i ->
+                    val r = g!!.getJSONObject(i)
+                    RootGap(
+                        check = r.optString("check"),
+                        fix = r.optString("fix"),
+                        detail = r.optString("detail"),
+                        points = r.optInt("points"),
+                        max = r.optInt("max"),
+                    )
+                }
+                return RootScore(
+                    score = o.optInt("score"),
+                    grade = o.optString("grade", "?"),
+                    gaps = gaps,
+                )
+            }
+        }
+    }
+
+    data class RootRadar(
+        val kernel: String,
+        val patch: String,
+        val soc: String,
+        val unlocked: Boolean?,
+        val best: String?,
+        val plan: List<RootPath>,
+        val score: RootScore,
+    ) {
+        companion object {
+            fun of(o: JSONObject): RootRadar {
+                val dev = o.optJSONObject("device") ?: JSONObject()
+                val plan = o.optJSONArray("plan")
+                return RootRadar(
+                    kernel = dev.optString("kernel"),
+                    patch = dev.optString("patch"),
+                    soc = dev.optString("soc"),
+                    unlocked = if (dev.isNull("unlocked")) null else dev.optBoolean("unlocked"),
+                    best = if (o.isNull("best")) null else o.optString("best"),
+                    plan = (0 until (plan?.length() ?: 0)).map { RootPath.of(plan!!.getJSONObject(it)) },
+                    score = RootScore.of(o.optJSONObject("score") ?: JSONObject()),
+                )
+            }
+        }
+    }
+
+    /** Device facts, every root path ranked, and the proof-of-root score. */
+    suspend fun rootRadar(): RootRadar = RootRadar.of(JSONObject(execJson("loader")))
+
     // ------------------------------------------------------------- ecosystem
 
     data class Ecosystem(

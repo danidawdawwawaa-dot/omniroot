@@ -49,6 +49,7 @@ import dev.kernist.manager.ui.HidingScreen
 import dev.kernist.manager.ui.GameModeScreen
 import dev.kernist.manager.ui.RomBuilderScreen
 import dev.kernist.manager.ui.IdentityScreen
+import dev.kernist.manager.ui.RootRadarScreen
 import dev.kernist.manager.ui.IntegrityScreen
 import dev.kernist.manager.ui.TweaksScreen
 import dev.kernist.manager.ui.SuperkeyScreen
@@ -91,6 +92,7 @@ enum class Destination(
     Boot("Boot image", "Inspect, patch and verify boot.img", OmniIcons.Build, false),
     Hiding("Hiding", "Denylist and what an app can see", OmniIcons.Hide, false),
     Identity("Identity", "What this device leaks, and what it claims", OmniIcons.Fingerprint, false),
+    RootRadar("Root Radar", "Every way in, ranked, and what a root is worth", OmniIcons.Fingerprint, false),
     Integrity("Integrity", "Play Integrity levels and bootloader props", OmniIcons.Lock, false),
     Gaming("Gaming", "Performance profiles for games", OmniIcons.Gamepad, false),
     GameMode("Game Mode", "One-tap gaming optimization", OmniIcons.Gamepad, false),
@@ -196,6 +198,7 @@ fun KernistApp(client: KernistClient) {
                         Destination.Boot -> BootImageScreen(client, ::notify)
                         Destination.Hiding -> HidingScreen(client, ::notify)
                         Destination.Identity -> IdentityScreen(client, ::notify)
+                        Destination.RootRadar -> RootRadarScreen(client, ::notify)
                         Destination.Integrity -> IntegrityScreen(client, ::notify)
                         Destination.Gaming -> GamingScreen(client, ::notify)
                         Destination.GameMode -> GameModeScreen(client, ::notify)
