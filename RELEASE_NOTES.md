@@ -33,6 +33,13 @@ Debug-signed manager APK, built by `scripts/build-apk.sh` with no Android SDK
   run as would be a silent no-op.
 - **Navigation** - the drawer scrolls, so every screen (Settings included) is
   reachable on short screens and in landscape.
+- **Root Radar** - every way to root this device in one ranked list. Boot-image
+  routes (Magisk, KernelSU, APatch) need an unlocked bootloader; temporary-root
+  loaders (GhostLock CVE-2026-43499, Shark, DFRoot and DirtyFrag CVE-2026-43284,
+  Magpie) work with it locked. Each row says whether it fits *this* kernel, and
+  "I don't know" is shown as unknown, never as no. The same screen scores the
+  current root 0-100 (bootloader, verified boot, SELinux, su, manager, modules,
+  integrity, patch) and names every gap with its fix.
 
 **What needs the `kernistd` daemon** (not in this APK): actually enforcing hiding,
 mounting modules, and loading kernel payloads. Without it every screen says
