@@ -527,6 +527,216 @@ object Secure {
         ),
     )
 
+    /**
+     * Temporary-root loaders, mirrored field-for-field from
+     * `engines.TEMPORARY_ROOT`.
+     *
+     * These get uid 0 on a *locked* bootloader by exploiting a kernel bug.
+     * kernist does not run them: it says which one fits this device, what it
+     * needs, and where it comes from. `kernel` is `[kernel_min, kernel_max]`,
+     * compared on (major, minor).
+     */
+    val TEMPORARY_ROOT: Map<String, Map<String, Any?>> = linkedMapOf(
+        "ghostlock" to linkedMapOf(
+            "label" to "GhostLock",
+            "cve" to "CVE-2026-43499",
+            "vector" to "rtmutex remove_waiter() use-after-free",
+            "kernel_min" to "5.10",
+            "kernel_max" to "6.12",
+            "soc" to null,
+            "needs" to listOf("kernel offsets for this build", "the GhostLock app"),
+            "gives" to "temporary uid 0 on a locked bootloader",
+            "modules_after" to true,
+            "persistent" to false,
+            "risk" to "medium",
+            "source" to "github.com/YuKongA/ghostlock-app",
+        ),
+        "shark" to linkedMapOf(
+            "label" to "Shark",
+            "cve" to "vendor advisory",
+            "vector" to "vendor kernel bug driven over adb/Shizuku",
+            "kernel_min" to "4.14",
+            "kernel_max" to "6.6",
+            "soc" to "Qualcomm/MediaTek (OnePlus, OPPO, Realme, iQOO)",
+            "needs" to listOf("adb shell or Shizuku", "the Shark app"),
+            "gives" to "temporary root shell without unlocking",
+            "modules_after" to false,
+            "persistent" to false,
+            "risk" to "medium",
+            "source" to "Shark app (t.me/modulostk guides)",
+        ),
+        "dfroot" to linkedMapOf(
+            "label" to "DFRoot",
+            "cve" to "CVE-2026-43284",
+            "vector" to "DirtyFrag page-cache write",
+            "kernel_min" to "5.10",
+            "kernel_max" to "6.12",
+            "soc" to null,
+            "needs" to listOf("the DFRoot app", "a KernelSU-compatible manager"),
+            "gives" to "uid 0, then a loaded kernel module",
+            "modules_after" to true,
+            "persistent" to false,
+            "risk" to "medium",
+            "source" to "github.com/diabl0w/DFRoot",
+        ),
+        "dirtyfrag" to linkedMapOf(
+            "label" to "DirtyFrag",
+            "cve" to "CVE-2026-43284",
+            "vector" to "DirtyFrag page-cache write (hardened fork)",
+            "kernel_min" to "5.10",
+            "kernel_max" to "6.12",
+            "soc" to null,
+            "needs" to listOf("the DirtyFrag app"),
+            "gives" to "temporary uid 0 without unlocking",
+            "modules_after" to true,
+            "persistent" to false,
+            "risk" to "medium",
+            "source" to "xdaforums.com/t/app-root-dirtyfrag",
+        ),
+        "magpie" to linkedMapOf(
+            "label" to "Magpie",
+            "cve" to "vendor advisory",
+            "vector" to "patched boot.img via exploit-assisted flash",
+            "kernel_min" to "4.9",
+            "kernel_max" to "6.12",
+            "soc" to "MediaTek",
+            "needs" to listOf("MediaTek SoC", "the Magpie tool"),
+            "gives" to "persistent root after a patch-and-flash",
+            "modules_after" to true,
+            "persistent" to true,
+            "risk" to "high",
+            "source" to "github.com/TanPeiSi/Magpie",
+        ),
+    )
+
+    /** The boot-image routes: they need an unlocked bootloader. */
+    val BOOT_IMAGE_PATHS: Map<String, String> = linkedMapOf(
+        "magisk" to "Magisk",
+        "kernelsu" to "KernelSU",
+        "apatch" to "APatch",
+    )
+
+    /** Every root path by id: boot-image routes first, then the exploits. */
+    val ROOT_PATHS: List<String> = BOOT_IMAGE_PATHS.keys.toList() + TEMPORARY_ROOT.keys.toList()
+
+    /**
+     * The proof-of-root checks, mirrored from `engines.ROOT_SCORE_CHECKS`:
+     * check -> (points, the value that earns them, how to fix it).
+     */
+    val ROOT_SCORE_CHECKS: Map<String, Triple<Int, Any, String>> = linkedMapOf(
+        "bootloader" to Triple(20, "locked", "re-lock the bootloader after flashing (fastboot flashing lock)"),
+        "verified_boot" to Triple(15, "green", "restore a signed vbmeta / re-enable verity"),
+        "selinux" to Triple(15, "enforcing", "setenforce 1 and fix the policy"),
+        "su" to Triple(10, true, "install a manager that provides su"),
+        "manager" to Triple(10, true, "install the kernist manager package"),
+        "modules" to Triple(10, true, "load a module to prove the backend works"),
+        "integrity" to Triple(10, "meets_device", "add a hiding profile and deny the app doing the check"),
+        "patch" to Triple(10, "current", "update to the newest security patch the device supports"),
+    )
+
+    /** (major, minor) from a kernel release, or null when it says nothing. */
+    fun kernelMajorMinor(release: String): Pair<Int, Int>? {
+        val m = Regex("^\\s*(\\d+)\\.(\\d+)").find(release) ?: return null
+        return m.groupValues[1].toInt() to m.groupValues[2].toInt()
+    }
+
+    /**
+     * Is this kernel inside [min, max]? null when either side is unparsable,
+     * because "I don't know" is not "no" -- same tri-state as the daemon.
+     */
+    fun kernelInRange(release: String, min: String, max: String): Boolean? {
+        val km = kernelMajorMinor(release) ?: return null
+        val lo = kernelMajorMinor(min) ?: return null
+        val hi = kernelMajorMinor(max) ?: return null
+        return km.first * 1000 + km.second in (lo.first * 1000 + lo.second)..(hi.first * 1000 + hi.second)
+    }
+
+    /**
+     * Rank every root path for one device. Mirrors `engines.loader_plan`.
+     * `available` is tri-state: true / false / null (unknown).
+     */
+    fun loaderPlan(
+        kernel: String = "",
+        patch: String = "",
+        soc: String = "",
+        unlocked: Boolean? = null,
+    ): JSONObject {
+        val rows = mutableListOf<Map<String, Any?>>()
+        for ((name, label) in BOOT_IMAGE_PATHS) {
+            rows.add(
+                linkedMapOf(
+                    "method" to name, "label" to label, "kind" to "boot-image",
+                    "available" to when (unlocked) {
+                        true -> true
+                        false -> false
+                        null -> null
+                    },
+                    "needs_unlock" to true, "risk" to "low",
+                    "reason" to when (unlocked) {
+                        true -> "bootloader is unlocked: flash a patched boot image"
+                        false -> "needs an unlocked bootloader, which this device does not have"
+                        null -> "needs an unlocked bootloader; unlock state unknown"
+                    },
+                ),
+            )
+        }
+        for ((name, spec) in TEMPORARY_ROOT) {
+            val fits = kernelInRange(kernel, spec["kernel_min"] as String, spec["kernel_max"] as String)
+            rows.add(
+                linkedMapOf(
+                    "method" to name, "label" to spec["label"], "kind" to "temporary",
+                    "available" to fits, "needs_unlock" to false, "risk" to spec["risk"],
+                    "cve" to spec["cve"], "kernel" to listOf(spec["kernel_min"], spec["kernel_max"]),
+                    "source" to spec["source"],
+                    "reason" to when (fits) {
+                        null -> "unknown: no kernel release to compare against " +
+                            "${spec["kernel_min"]}-${spec["kernel_max"]}"
+                        true -> "kernel $kernel is inside ${spec["kernel_min"]}-${spec["kernel_max"]}"
+                        false -> "kernel ${kernel.ifEmpty { "?" }} is outside " +
+                            "${spec["kernel_min"]}-${spec["kernel_max"]}"
+                    },
+                ),
+            )
+        }
+        val rank = { r: Map<String, Any?> ->
+            val avail = r["available"]
+            val a = when (avail) { true -> 0; null -> 1; else -> 2 }
+            val b = if (r["kind"] == "temporary" && unlocked != true) 0 else 1
+            val c = when (r["risk"]) { "low" -> 0; "medium" -> 1; else -> 2 }
+            a * 100 + b * 10 + c
+        }
+        val sorted = rows.sortedBy(rank)
+        val best = sorted.firstOrNull { it["available"] == true }
+        return JSONObject()
+            .put("device", JSONObject().put("kernel", kernel).put("patch", patch)
+                .put("soc", soc).put("unlocked", unlocked))
+            .put("plan", JSONArray(sorted.map { JSONObject(it) }))
+            .put("best", best?.get("method"))
+            .put("known", ROOT_PATHS.size)
+    }
+
+    /** 0-100 root-quality score from observations. Mirrors `engines.root_score`. */
+    fun rootScore(facts: Map<String, Any?>): JSONObject {
+        var score = 0
+        val checks = JSONArray()
+        val gaps = JSONArray()
+        for ((name, spec) in ROOT_SCORE_CHECKS) {
+            val (max, good, fix) = spec
+            val got = facts[name]
+            val ok = got != null && got == good
+            val points = if (ok) max else 0
+            score += points
+            val row = JSONObject().put("check", name).put("ok", ok).put("points", points)
+                .put("max", max).put("detail", got?.toString() ?: "unknown").put("fix", fix)
+            checks.put(row)
+            if (!ok) gaps.put(row)
+        }
+        score = minOf(100, score)
+        return JSONObject().put("score", score).put("max", 100)
+            .put("grade", when { score >= 90 -> "excellent"; score >= 70 -> "good"; score >= 40 -> "partial"; else -> "poor" })
+            .put("checks", checks).put("gaps", gaps)
+    }
+
     /** Paths a su probe walks. Expected to fail on a clean device. */
     val SU_PATHS: List<String> = listOf(
         "/system/bin/su",

@@ -832,6 +832,20 @@ eq "score names its gaps" \
   "$(RP 'print(bool(engines.root_score({})["gaps"]))')" True
 eq "perfect facts score 100" \
   "$(RP 'print(engines.root_score({k:v["good"] for k,v in engines.ROOT_SCORE_CHECKS.items()})["score"])')" 100
+check "Secure.kt mirrors every temporary-root method and kernel range" "$(cat <<'PY'
+python3 -c 'import sys,re;sys.path.insert(0,"'"$ROOT"'/userspace/kernistd");import engines
+src=open("'"$ROOT"'/manager/app/src/main/java/dev/kernist/manager/core/Secure.kt").read()
+bad=[m for m,e in engines.TEMPORARY_ROOT.items() if not re.search(r"\"%s\" to linkedMapOf\(" % m, src) or ("\"kernel_min\" to \"%s\"" % e["kernel_min"]) not in src or ("\"kernel_max\" to \"%s\"" % e["kernel_max"]) not in src]
+print(bad or "");sys.exit(0 if not bad else 1)'
+PY
+)"
+check "Secure.kt mirrors every root-score check" "$(cat <<'PY'
+python3 -c 'import sys,re;sys.path.insert(0,"'"$ROOT"'/userspace/kernistd");import engines
+src=open("'"$ROOT"'/manager/app/src/main/java/dev/kernist/manager/core/Secure.kt").read()
+bad=[k for k in engines.ROOT_SCORE_CHECKS if ("\"%s\" to Triple(" % k) not in src]
+print(bad or "");sys.exit(0 if not bad else 1)'
+PY
+)"
 
 echo "== dependency cache honesty =="
 # AARs are cached by artifact name, so bumping a version leaves the old file in
